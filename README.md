@@ -1,4 +1,4 @@
-# Lab 6 - Three.js: Trình soạn thảo 3D nâng cao với Ánh sáng & Vật liệu
+# graphicsPlayground - Three.js: Trình soạn thảo đồ họa, càng làm càng dui!
 
 ## Mô tả Lab 6
 
