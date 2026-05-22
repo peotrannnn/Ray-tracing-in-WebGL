@@ -1,0 +1,14 @@
+{
+  "name": "lab4-threejs",
+  "version": "1.0.0",
+  "description": "Lab 4: Setting up environment and drawing box + plane using Three.js",
+  "main": "index.html",
+  "scripts": {
+    "start": "npx http-server . -p 8080",
+    "dev": "npx http-server . -p 8080 -o"
+  },
+  "dependencies": {
+    "three": "^0.158.0",
+    "lil-gui": "^0.19.1"
+  }
+}

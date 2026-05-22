@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lab 4 - Three.js Advanced Editor</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #000;
+        }
+        #gui-container {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            z-index: 100;
+            background: rgba(30, 30, 40, 0.9);
+            backdrop-filter: blur(10px);
+            border-radius: 12px;
+            padding: 5px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+            border: 1px solid rgba(255,255,255,0.1);
+            width: 300px;
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+        .lil-gui { 
+            --background-color: #2a2a35;
+            --text-color: #eee;
+            --title-background-color: #3a3a45;
+            --widget-color: #444;
+            --hover-color: #555;
+            --focus-color: #666;
+            --number-color: #2cc9ff;
+            --string-color: #a2ff00;
+            font-size: 13px;
+        }
+        .lil-gui.root {
+            width: 100% !important;
+        }
+        .instruction {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            background: rgba(0,0,0,0.7);
+            color: #fff;
+            padding: 10px 15px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-family: monospace;
+            pointer-events: none;
+            z-index: 90;
+            border-left: 4px solid #2cc9ff;
+            line-height: 1.5;
+        }
+        canvas {
+            display: block;
+            outline: none;
+        }
+        #loading {
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-family: sans-serif;
+            pointer-events: none;
+            transition: opacity 0.5s;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading">Đang tải tài nguyên 3D...</div>
+    
+    <div id="gui-container"></div>
+
+    <div class="instruction">
+        <strong>Điều khiển:</strong><br>
+        • Click chuột trái: Chọn vật thể / Xoay camera<br>
+        • Click chuột phải: Dịch chuyển camera<br>
+        • Con lăn: Thu phóng<br>
+        • Phím <strong>ESC</strong>: Bỏ chọn vật thể
+    </div>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.min.js"
+            }
+        }
+    </script>
+    
+    <script type="module">
+        import * as THREE from 'three';
+        import { GUI } from 'lil-gui';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+        import { RectAreaLightHelper } from 'three/addons/helpers/RectAreaLightHelper.js';
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x111111);
+        scene.fog = new THREE.Fog(0x111111, 5, 50);
+
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(8, 6, 8);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.body.appendChild(renderer.domElement);
+
+        RectAreaLightUniformsLib.init();
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.maxPolarAngle = Math.PI / 2 - 0.05;
+
+        const gridHelper = new THREE.GridHelper(50, 50, 0x444444, 0x222222);
+        scene.add(gridHelper);
+
+        const planeGeometry = new THREE.PlaneGeometry(100, 100);
+        const planeMaterial = new THREE.MeshStandardMaterial({ 
+            color: 0x222222, 
+            roughness: 0.8, 
+            metalness: 0.2 
+        });
+        const plane = new THREE.Mesh(planeGeometry, planeMaterial);
+        plane.rotation.x = -Math.PI / 2;
+        plane.position.y = -0.01;
+        plane.receiveShadow = true;
+        scene.add(plane);
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+        scene.add(ambientLight);
+
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
+        dirLight.position.set(5, 10, 5);
+        dirLight.castShadow = true;
+        dirLight.shadow.mapSize.width = 2048;
+        dirLight.shadow.mapSize.height = 2048;
+        scene.add(dirLight);
+
+        const rectLight = new THREE.RectAreaLight(0x00ffff, 5, 4, 2);
+        rectLight.position.set(-5, 4, 5);
+        rectLight.lookAt(0, 0, 0);
+        scene.add(rectLight);
+        const rectLightHelper = new RectAreaLightHelper(rectLight);
+        rectLight.add(rectLightHelper);
+
+        // --- Light helpers management ---
+        const lightHelpers = [];
+        const dirLightHelper = new THREE.DirectionalLightHelper(dirLight, 0.5);
+        scene.add(dirLightHelper);
+        lightHelpers.push(dirLightHelper);
+        lightHelpers.push(rectLightHelper);
+
+        const pmremGenerator = new THREE.PMREMGenerator(renderer);
+        scene.environment = pmremGenerator.fromScene(scene).texture;
+
+        const objects = [];
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        let selectedObject = null;
+        let selectionBox = null;
+
+        function updateSelectionHelper() {
+            if (selectionBox) {
+                scene.remove(selectionBox);
+                selectionBox = null;
+            }
+            if (selectedObject) {
+                selectionBox = new THREE.BoxHelper(selectedObject, 0xffff00);
+                scene.add(selectionBox);
+            }
+        }
+
+        function selectObject(object) {
+            selectedObject = object;
+            updateSelectionHelper();
+            updateObjectEditorGUI();
+        }
+
+        function deselectObject() {
+            selectedObject = null;
+            updateSelectionHelper();
+            updateObjectEditorGUI();
+        }
+
+        window.addEventListener('pointerdown', (event) => {
+            if (event.target.closest('.lil-gui')) return;
+
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(objects);
+
+            if (intersects.length > 0) {
+                if (selectedObject !== intersects[0].object) {
+                    selectObject(intersects[0].object);
+                }
+            }
+        });
+
+        window.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') {
+                deselectObject();
+            }
+        });
+
+        function createCanvasTexture(drawCallback, width = 256, height = 256) {
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            drawCallback(ctx, width, height);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function createNoiseTexture(baseColor, noiseScale = 0.3, width = 256, height = 256) {
+            return createCanvasTexture((ctx, w, h) => {
+                const imageData = ctx.createImageData(w, h);
+                const r = (baseColor >> 16) & 0xff;
+                const g = (baseColor >> 8) & 0xff;
+                const b = baseColor & 0xff;
+                for (let i = 0; i < imageData.data.length; i += 4) {
+                    const noise = (Math.random() - 0.5) * 2 * noiseScale * 255;
+                    imageData.data[i] = Math.min(255, Math.max(0, r + noise));
+                    imageData.data[i+1] = Math.min(255, Math.max(0, g + noise));
+                    imageData.data[i+2] = Math.min(255, Math.max(0, b + noise));
+                    imageData.data[i+3] = 255;
+                }
+                ctx.putImageData(imageData, 0, 0);
+            }, width, height);
+        }
+
+        function createFabricTexture(width = 256, height = 256) {
+            return createCanvasTexture((ctx, w, h) => {
+                const size = 32;
+                for (let y = 0; y < h; y += size) {
+                    for (let x = 0; x < w; x += size) {
+                        ctx.fillStyle = (Math.floor(x/size) + Math.floor(y/size)) % 2 === 0 ? '#cc3333' : '#eeeeee';
+                        ctx.fillRect(x, y, size, size);
+                    }
+                }
+            }, width, height);
+        }
+
+        function createWaterTexture(width = 256, height = 256) {
+            return createCanvasTexture((ctx, w, h) => {
+                ctx.fillStyle = '#1a5c8a';
+                ctx.fillRect(0, 0, w, h);
+                ctx.strokeStyle = '#4aa3df';
+                ctx.lineWidth = 2;
+                for (let y = 0; y < h; y += 8) {
+                    ctx.beginPath();
+                    for (let x = 0; x < w; x += 4) {
+                        const yOffset = Math.sin(x * 0.05 + y * 0.1) * 3;
+                        if (x === 0) ctx.moveTo(x, y + yOffset);
+                        else ctx.lineTo(x, y + yOffset);
+                    }
+                    ctx.stroke();
+                }
+            }, width, height);
+        }
+
+        const materialPresets = {
+            stone: () => {
+                const diffuse = createNoiseTexture(0x888888, 0.25);
+                const roughnessMap = createNoiseTexture(0x808080, 0.4);
+                const mat = new THREE.MeshStandardMaterial({
+                    color: 0xaaaaaa,
+                    roughness: 0.8,
+                    metalness: 0.1,
+                    map: diffuse,
+                    roughnessMap: roughnessMap,
+                    envMapIntensity: 0.3
+                });
+                return mat;
+            },
+            metal: () => {
+                const diffuse = createNoiseTexture(0x444444, 0.15);
+                const roughnessMap = createNoiseTexture(0x808080, 0.3);
+                const mat = new THREE.MeshStandardMaterial({
+                    color: 0x888888,
+                    roughness: 0.25,
+                    metalness: 1.0,
+                    map: diffuse,
+                    roughnessMap: roughnessMap,
+                    envMapIntensity: 1.0
+                });
+                return mat;
+            },
+            fabric: () => {
+                const diffuse = createFabricTexture();
+                const roughnessMap = createNoiseTexture(0x808080, 0.6);
+                const mat = new THREE.MeshStandardMaterial({
+                    color: 0xffffff,
+                    roughness: 0.9,
+                    metalness: 0.0,
+                    map: diffuse,
+                    roughnessMap: roughnessMap,
+                    envMapIntensity: 0.1
+                });
+                return mat;
+            },
+            dirt: () => {
+                const diffuse = createNoiseTexture(0x8b5a2b, 0.35);
+                const roughnessMap = createNoiseTexture(0x808080, 0.7);
+                const mat = new THREE.MeshStandardMaterial({
+                    color: 0x8b5a2b,
+                    roughness: 0.95,
+                    metalness: 0.0,
+                    map: diffuse,
+                    roughnessMap: roughnessMap,
+                    envMapIntensity: 0.1
+                });
+                return mat;
+            },
+            water: () => {
+                const diffuse = createWaterTexture();
+                const roughnessMap = createNoiseTexture(0x808080, 0.2);
+                const mat = new THREE.MeshStandardMaterial({
+                    color: 0x2266aa,
+                    roughness: 0.2,
+                    metalness: 0.1,
+                    map: diffuse,
+                    roughnessMap: roughnessMap,
+                    envMapIntensity: 0.8
+                });
+                return mat;
+            },
+            glass: () => {
+                const mat = new THREE.MeshStandardMaterial({
+                    color: 0xaaddff,
+                    roughness: 0.05,
+                    metalness: 0.2,
+                    transparent: true,
+                    opacity: 0.4,
+                    envMapIntensity: 1.2,
+                    depthWrite: false
+                });
+                return mat;
+            }
+        };
+
+        function applyMaterialPreset(mesh, presetName) {
+            if (!mesh || mesh.userData.isLightSource) return;
+            if (!materialPresets[presetName]) return;
+
+            if (mesh.material) {
+                if (Array.isArray(mesh.material)) {
+                    mesh.material.forEach(m => m.dispose());
+                } else {
+                    mesh.material.dispose();
+                }
+            }
+
+            const newMaterial = materialPresets[presetName]();
+            mesh.material = newMaterial;
+            mesh.material.wireframe = false;
+            updateObjectEditorGUI();
+        }
+
+        const gui = new GUI({ container: document.getElementById('gui-container'), width: 300 });
+
+        const envFolder = gui.addFolder('Môi trường (Environment)');
+        
+        const fogParams = {
+            color: scene.fog.color.getHex(),
+            near: scene.fog.near,
+            far: scene.fog.far,
+            enabled: true
+        };
+        
+        envFolder.add(fogParams, 'enabled').name('Bật Sương mù').onChange(v => {
+            scene.fog = v ? new THREE.Fog(fogParams.color, fogParams.near, fogParams.far) : null;
+        });
+        envFolder.addColor(fogParams, 'color').name('Màu sương mù').onChange(v => {
+            if(scene.fog) scene.fog.color.setHex(v);
+            scene.background.setHex(v);
+        });
+        envFolder.add(fogParams, 'near', 0, 50).name('Fog Near').onChange(v => { if(scene.fog) scene.fog.near = v; });
+        envFolder.add(fogParams, 'far', 10, 100).name('Fog Far').onChange(v => { if(scene.fog) scene.fog.far = v; });
+
+        envFolder.add(ambientLight, 'intensity', 0, 2).name('Ambient Intensity');
+        
+        const dirLightParams = {
+            intensity: dirLight.intensity,
+            color: dirLight.color.getHex(),
+            x: dirLight.position.x,
+            y: dirLight.position.y,
+            z: dirLight.position.z
+        };
+        const dirLightFolder = envFolder.addFolder('Directional Light');
+        dirLightFolder.add(dirLightParams, 'intensity', 0, 5).name('Intensity').onChange(v => dirLight.intensity = v);
+        dirLightFolder.addColor(dirLightParams, 'color').name('Color').onChange(v => dirLight.color.setHex(v));
+        dirLightFolder.add(dirLightParams, 'x', -20, 20).name('Pos X').onChange(v => dirLight.position.x = v);
+        dirLightFolder.add(dirLightParams, 'y', 0, 20).name('Pos Y').onChange(v => dirLight.position.y = v);
+        dirLightFolder.add(dirLightParams, 'z', -20, 20).name('Pos Z').onChange(v => dirLight.position.z = v);
+
+        const rectLightParams = {
+            intensity: rectLight.intensity,
+            color: rectLight.color.getHex(),
+            width: rectLight.width,
+            height: rectLight.height
+        };
+        const rectLightFolder = envFolder.addFolder('RectAreaLight');
+        rectLightFolder.add(rectLightParams, 'intensity', 0, 20).name('Intensity').onChange(v => rectLight.intensity = v);
+        rectLightFolder.addColor(rectLightParams, 'color').name('Color').onChange(v => rectLight.color.setHex(v));
+        rectLightFolder.add(rectLightParams, 'width', 1, 10).name('Width').onChange(v => rectLight.width = v);
+        rectLightFolder.add(rectLightParams, 'height', 1, 10).name('Height').onChange(v => rectLight.height = v);
+        rectLightFolder.add({ update: () => rectLightHelper.update() }, 'update').name('Cập nhật Helper');
+
+        // Show Light Helpers toggle
+        const lightHelpersConfig = { show: true };
+        envFolder.add(lightHelpersConfig, 'show').name('Show Light Helpers').onChange(v => {
+            lightHelpers.forEach(helper => helper.visible = v);
+        });
+
+        const toolsFolder = gui.addFolder('Thêm Vật thể');
+        
+        const toolsConfig = {
+            addCube: () => {
+                const geo = new THREE.BoxGeometry(1, 1, 1);
+                const mat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.position.set((Math.random()-0.5)*5, 0.5, (Math.random()-0.5)*5);
+                mesh.castShadow = true;
+                mesh.receiveShadow = true;
+                scene.add(mesh);
+                objects.push(mesh);
+                selectObject(mesh);
+            },
+            addSphere: () => {
+                const geo = new THREE.SphereGeometry(0.6, 32, 16);
+                const mat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.position.set((Math.random()-0.5)*5, 0.6, (Math.random()-0.5)*5);
+                mesh.castShadow = true;
+                mesh.receiveShadow = true;
+                scene.add(mesh);
+                objects.push(mesh);
+                selectObject(mesh);
+            },
+            addPointLight: () => {
+                const light = new THREE.PointLight(Math.random() * 0xffffff, 10, 10);
+                light.position.set((Math.random()-0.5)*5, 2, (Math.random()-0.5)*5);
+                light.castShadow = true;
+                light.shadow.bias = -0.0001;
+                
+                const bulbGeo = new THREE.SphereGeometry(0.2, 16, 8);
+                const bulbMat = new THREE.MeshBasicMaterial({ color: light.color });
+                const bulb = new THREE.Mesh(bulbGeo, bulbMat);
+                
+                light.add(bulb);
+                bulb.userData.isLightSource = true;
+                bulb.userData.parentLight = light;
+
+                const pointLightHelper = new THREE.PointLightHelper(light, 0.5);
+                scene.add(pointLightHelper);
+                light.userData.helper = pointLightHelper;
+                lightHelpers.push(pointLightHelper);
+                
+                scene.add(light);
+                objects.push(bulb);
+                selectObject(bulb);
+            }
+        };
+
+        toolsFolder.add(toolsConfig, 'addCube').name('Thêm Khối Hộp');
+        toolsFolder.add(toolsConfig, 'addSphere').name('Thêm Khối Cầu');
+        toolsFolder.add(toolsConfig, 'addPointLight').name('Thêm Đèn');
+
+        let objectEditorFolder = null;
+
+        function updateObjectEditorGUI() {
+            if (objectEditorFolder) {
+                objectEditorFolder.destroy();
+                objectEditorFolder = null;
+            }
+
+            if (!selectedObject) {
+                return;
+            }
+
+            const typeLabel = selectedObject.userData.isLightSource 
+                ? 'Point Light' 
+                : selectedObject.geometry.type.replace('Geometry', '');
+
+            objectEditorFolder = gui.addFolder(`Chỉnh sửa: ${typeLabel}`);
+
+            objectEditorFolder.add(selectedObject.position, 'x', -10, 10).name('Pos X');
+            objectEditorFolder.add(selectedObject.position, 'y', 0, 10).name('Pos Y');
+            objectEditorFolder.add(selectedObject.position, 'z', -10, 10).name('Pos Z');
+
+            if (!selectedObject.userData.isLightSource) {
+                objectEditorFolder.add(selectedObject.scale, 'x', 0.1, 5).name('Scale X');
+                objectEditorFolder.add(selectedObject.scale, 'y', 0.1, 5).name('Scale Y');
+                objectEditorFolder.add(selectedObject.scale, 'z', 0.1, 5).name('Scale Z');
+
+                const rotParams = { 
+                    rx: THREE.MathUtils.radToDeg(selectedObject.rotation.x),
+                    ry: THREE.MathUtils.radToDeg(selectedObject.rotation.y),
+                    rz: THREE.MathUtils.radToDeg(selectedObject.rotation.z)
+                };
+                const rotFolder = objectEditorFolder.addFolder('Rotation (deg)');
+                rotFolder.add(rotParams, 'rx', -180, 180).onChange(v => selectedObject.rotation.x = THREE.MathUtils.degToRad(v));
+                rotFolder.add(rotParams, 'ry', -180, 180).onChange(v => selectedObject.rotation.y = THREE.MathUtils.degToRad(v));
+                rotFolder.add(rotParams, 'rz', -180, 180).onChange(v => selectedObject.rotation.z = THREE.MathUtils.degToRad(v));
+
+                const colorObj = { color: selectedObject.material.color.getHex() };
+                objectEditorFolder.addColor(colorObj, 'color').name('Màu sắc').onChange(v => {
+                    selectedObject.material.color.setHex(v);
+                });
+
+                if (selectedObject.material.metalness !== undefined) {
+                    objectEditorFolder.add(selectedObject.material, 'metalness', 0, 1).name('Metalness');
+                    objectEditorFolder.add(selectedObject.material, 'roughness', 0, 1).name('Roughness');
+                }
+
+                objectEditorFolder.add(selectedObject.material, 'wireframe').name('Wireframe');
+                objectEditorFolder.add(selectedObject, 'castShadow').name('Cast Shadow');
+                objectEditorFolder.add(selectedObject, 'receiveShadow').name('Receive Shadow');
+
+                const presetNames = ['none', 'stone', 'metal', 'fabric', 'dirt', 'water', 'glass'];
+                const presetParams = { preset: 'none' };
+                objectEditorFolder.add(presetParams, 'preset', presetNames).name('Material Preset').onChange(val => {
+                    if (val !== 'none') {
+                        applyMaterialPreset(selectedObject, val);
+                    }
+                });
+
+            } else {
+                const light = selectedObject.userData.parentLight;
+                
+                const lightColor = { color: light.color.getHex() };
+                objectEditorFolder.addColor(lightColor, 'color').name('Màu ánh sáng').onChange(v => {
+                    light.color.setHex(v);
+                    selectedObject.material.color.setHex(v);
+                });
+
+                objectEditorFolder.add(light, 'intensity', 0, 50).name('Cường độ (Intensity)');
+                objectEditorFolder.add(light, 'distance', 0, 50).name('Khoảng cách (Distance)');
+                objectEditorFolder.add(light, 'decay', 0, 2).name('Phân rã (Decay)');
+            }
+
+            objectEditorFolder.add({
+                delete: () => {
+                    if (selectedObject.userData.isLightSource) {
+                        const light = selectedObject.userData.parentLight;
+                        if (light.userData.helper) {
+                            scene.remove(light.userData.helper);
+                            const idx = lightHelpers.indexOf(light.userData.helper);
+                            if (idx > -1) lightHelpers.splice(idx, 1);
+                        }
+                        scene.remove(light);
+                    } else {
+                        scene.remove(selectedObject);
+                        if (selectedObject.geometry) selectedObject.geometry.dispose();
+                        if (selectedObject.material) {
+                            if (Array.isArray(selectedObject.material)) {
+                                selectedObject.material.forEach(m => m.dispose());
+                            } else {
+                                selectedObject.material.dispose();
+                            }
+                        }
+                    }
+                    
+                    const index = objects.indexOf(selectedObject);
+                    if (index > -1) objects.splice(index, 1);
+                    
+                    deselectObject();
+                }
+            }, 'delete').name('Xóa vật thể');
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+
+            if (selectedObject && selectionBox) {
+                selectionBox.update();
+            }
+
+            renderer.render(scene, camera);
+        }
+        
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        document.getElementById('loading').style.opacity = 0;
+        
+        toolsConfig.addCube();
+    </script>
+</body>
+</html>
