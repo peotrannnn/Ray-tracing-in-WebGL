@@ -133,7 +133,17 @@
             color: white;
             font-family: sans-serif;
             pointer-events: none;
+            background: rgba(6, 10, 16, 0.82);
+            border: 1px solid rgba(255,255,255,0.16);
+            border-radius: 10px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+            padding: 12px 16px;
+            z-index: 220;
+            opacity: 1;
             transition: opacity 0.5s;
+        }
+        #loading.hidden {
+            opacity: 0;
         }
         @media (max-width: 900px) {
             #gui-container {
@@ -227,13 +237,104 @@
         controls.maxPolarAngle = Math.PI / 2 - 0.05;
 
         const gridHelper = new THREE.GridHelper(50, 50, 0x444444, 0x222222);
+        gridHelper.material.transparent = true;
+        gridHelper.material.opacity = 0.18;
+        gridHelper.material.depthWrite = false;
         scene.add(gridHelper);
 
+        function createElegantFloorTexture(width = 1024, height = 1024) {
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            const cells = 8;
+            const cellWidth = width / cells;
+            const cellHeight = height / cells;
+            const colors = ['#2b3037', '#38383a'];
+
+            for (let y = 0; y < cells; y++) {
+                for (let x = 0; x < cells; x++) {
+                    const baseColor = colors[(x + y) % 2];
+                    const px = x * cellWidth;
+                    const py = y * cellHeight;
+                    const gradient = ctx.createLinearGradient(px, py, px + cellWidth, py + cellHeight);
+                    gradient.addColorStop(0, baseColor);
+                    gradient.addColorStop(1, (x + y) % 2 === 0 ? '#252b31' : '#414044');
+                    ctx.fillStyle = gradient;
+                    ctx.fillRect(px, py, cellWidth, cellHeight);
+
+                    ctx.strokeStyle = 'rgba(224, 203, 145, 0.12)';
+                    ctx.lineWidth = 3;
+                    ctx.strokeRect(px + 2, py + 2, cellWidth - 4, cellHeight - 4);
+                }
+            }
+
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
+            ctx.lineWidth = 1;
+            for (let i = 0; i < width; i += 18) {
+                ctx.beginPath();
+                ctx.moveTo(i, 0);
+                ctx.lineTo(i + height * 0.35, height);
+                ctx.stroke();
+            }
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.colorSpace = THREE.SRGBColorSpace;
+            texture.wrapS = THREE.RepeatWrapping;
+            texture.wrapT = THREE.RepeatWrapping;
+            texture.repeat.set(6, 6);
+            texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+            return texture;
+        }
+
+        function createElegantFloorRoughnessMap(width = 1024, height = 1024) {
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            const cells = 8;
+            const cellWidth = width / cells;
+            const cellHeight = height / cells;
+
+            for (let y = 0; y < cells; y++) {
+                for (let x = 0; x < cells; x++) {
+                    ctx.fillStyle = (x + y) % 2 === 0 ? '#b8b8b8' : '#9f9f9f';
+                    ctx.fillRect(x * cellWidth, y * cellHeight, cellWidth, cellHeight);
+                }
+            }
+
+            ctx.strokeStyle = '#d0d0d0';
+            ctx.lineWidth = 4;
+            for (let i = 0; i <= cells; i++) {
+                const p = i * cellWidth;
+                ctx.beginPath();
+                ctx.moveTo(p, 0);
+                ctx.lineTo(p, height);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(0, p);
+                ctx.lineTo(width, p);
+                ctx.stroke();
+            }
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.wrapS = THREE.RepeatWrapping;
+            texture.wrapT = THREE.RepeatWrapping;
+            texture.repeat.set(6, 6);
+            texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+            return texture;
+        }
+
+        const floorTexture = createElegantFloorTexture();
+        const floorRoughnessMap = createElegantFloorRoughnessMap();
         const planeGeometry = new THREE.PlaneGeometry(100, 100);
         const planeMaterial = new THREE.MeshStandardMaterial({ 
-            color: 0x222222, 
-            roughness: 0.8, 
-            metalness: 0.2 
+            color: 0xffffff,
+            map: floorTexture,
+            roughnessMap: floorRoughnessMap,
+            roughness: 0.58,
+            metalness: 0.04,
+            envMapIntensity: 0.55
         });
         const plane = new THREE.Mesh(planeGeometry, planeMaterial);
         plane.rotation.x = -Math.PI / 2;
@@ -272,7 +373,7 @@
         const raycaster = new THREE.Raycaster();
         const mouse = new THREE.Vector2();
         let selectedObject = null;
-        let selectionBox = null;
+        let selectionOutline = null;
 
         const diagramPanel = document.getElementById('render-diagram');
         const instructionPanel = document.getElementById('instruction-panel');
@@ -280,6 +381,7 @@
         const diagramContext = diagramCanvas.getContext('2d');
         const diagramTitle = document.getElementById('diagram-title');
         const diagramCaption = document.getElementById('diagram-caption');
+        const loadingElement = document.getElementById('loading');
 
         const rasterVisualizationGroup = new THREE.Group();
         const rayTracingVisualizationGroup = new THREE.Group();
@@ -302,9 +404,403 @@
                 if (renderModeShowController) {
                     renderModeShowController.updateDisplay();
                 }
-                applyRenderMode();
+                requestRenderModeApply('Đang cập nhật minh họa...');
             }
         };
+
+        const MAX_RAY_OBJECTS = 24;
+        const MAX_RAY_LIGHTS = 8;
+        const rayTracingUniforms = {
+            uResolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+            uCameraPosition: { value: new THREE.Vector3() },
+            uCameraForward: { value: new THREE.Vector3(0, 0, -1) },
+            uCameraRight: { value: new THREE.Vector3(1, 0, 0) },
+            uCameraUp: { value: new THREE.Vector3(0, 1, 0) },
+            uCameraTanHalfFov: { value: Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5) },
+            uCameraAspect: { value: camera.aspect },
+            uObjectCount: { value: 0 },
+            uObjectWorld: { value: Array.from({ length: MAX_RAY_OBJECTS }, () => new THREE.Matrix4()) },
+            uObjectInverse: { value: Array.from({ length: MAX_RAY_OBJECTS }, () => new THREE.Matrix4()) },
+            uObjectMin: { value: Array.from({ length: MAX_RAY_OBJECTS }, () => new THREE.Vector3()) },
+            uObjectMax: { value: Array.from({ length: MAX_RAY_OBJECTS }, () => new THREE.Vector3()) },
+            uObjectColor: { value: Array.from({ length: MAX_RAY_OBJECTS }, () => new THREE.Color()) },
+            uObjectMaterial: { value: Array.from({ length: MAX_RAY_OBJECTS }, () => new THREE.Vector3(0.55, 0.0, 0.0)) },
+            uObjectTextureKind: { value: Array.from({ length: MAX_RAY_OBJECTS }, () => 0) },
+            uLightCount: { value: 0 },
+            uLightKind: { value: Array.from({ length: MAX_RAY_LIGHTS }, () => 0) },
+            uLightPosition: { value: Array.from({ length: MAX_RAY_LIGHTS }, () => new THREE.Vector3()) },
+            uLightDirection: { value: Array.from({ length: MAX_RAY_LIGHTS }, () => new THREE.Vector3(0, -1, 0)) },
+            uLightColor: { value: Array.from({ length: MAX_RAY_LIGHTS }, () => new THREE.Color()) },
+            uLightIntensity: { value: Array.from({ length: MAX_RAY_LIGHTS }, () => 0) },
+            uAmbientIntensity: { value: ambientLight.intensity },
+            uReflectionBounces: { value: renderModeConfig.reflectionBounces },
+            uFloorY: { value: plane.position.y + 0.006 },
+            uFogColor: { value: scene.background.clone() },
+            uFogNear: { value: scene.fog.near },
+            uFogFar: { value: scene.fog.far }
+        };
+
+        const rayTracingMaterial = new THREE.ShaderMaterial({
+            uniforms: rayTracingUniforms,
+            depthTest: false,
+            depthWrite: false,
+            vertexShader: `
+                varying vec2 vUv;
+
+                void main() {
+                    vUv = uv;
+                    gl_Position = vec4(position.xy, 0.0, 1.0);
+                }
+            `,
+            fragmentShader: `
+                precision highp float;
+
+                #define MAX_RAY_OBJECTS ${MAX_RAY_OBJECTS}
+                #define MAX_RAY_LIGHTS ${MAX_RAY_LIGHTS}
+                #define FAR_CLIP 1000.0
+
+                varying vec2 vUv;
+
+                uniform vec2 uResolution;
+                uniform vec3 uCameraPosition;
+                uniform vec3 uCameraForward;
+                uniform vec3 uCameraRight;
+                uniform vec3 uCameraUp;
+                uniform float uCameraTanHalfFov;
+                uniform float uCameraAspect;
+
+                uniform int uObjectCount;
+                uniform mat4 uObjectWorld[MAX_RAY_OBJECTS];
+                uniform mat4 uObjectInverse[MAX_RAY_OBJECTS];
+                uniform vec3 uObjectMin[MAX_RAY_OBJECTS];
+                uniform vec3 uObjectMax[MAX_RAY_OBJECTS];
+                uniform vec3 uObjectColor[MAX_RAY_OBJECTS];
+                uniform vec3 uObjectMaterial[MAX_RAY_OBJECTS];
+                uniform float uObjectTextureKind[MAX_RAY_OBJECTS];
+
+                uniform int uLightCount;
+                uniform float uLightKind[MAX_RAY_LIGHTS];
+                uniform vec3 uLightPosition[MAX_RAY_LIGHTS];
+                uniform vec3 uLightDirection[MAX_RAY_LIGHTS];
+                uniform vec3 uLightColor[MAX_RAY_LIGHTS];
+                uniform float uLightIntensity[MAX_RAY_LIGHTS];
+
+                uniform float uAmbientIntensity;
+                uniform int uReflectionBounces;
+                uniform float uFloorY;
+                uniform vec3 uFogColor;
+                uniform float uFogNear;
+                uniform float uFogFar;
+
+                struct Hit {
+                    float t;
+                    float hit;
+                    float kind;
+                    vec3 position;
+                    vec3 normal;
+                    vec3 color;
+                    float roughness;
+                    float metalness;
+                };
+
+                Hit makeMiss() {
+                    Hit h;
+                    h.t = FAR_CLIP;
+                    h.hit = 0.0;
+                    h.kind = -1.0;
+                    h.position = vec3(0.0);
+                    h.normal = vec3(0.0, 1.0, 0.0);
+                    h.color = vec3(0.0);
+                    h.roughness = 1.0;
+                    h.metalness = 0.0;
+                    return h;
+                }
+
+                vec3 getFloorColor(vec3 position) {
+                    vec2 tileCoord = position.xz * 0.48;
+                    vec2 tile = floor(tileCoord);
+                    vec2 cellUv = fract(tileCoord);
+                    float checker = mod(tile.x + tile.y, 2.0);
+                    vec3 a0 = vec3(0.169, 0.188, 0.216);
+                    vec3 a1 = vec3(0.145, 0.169, 0.192);
+                    vec3 b0 = vec3(0.220, 0.220, 0.227);
+                    vec3 b1 = vec3(0.255, 0.251, 0.267);
+                    float diagonal = clamp((cellUv.x + cellUv.y) * 0.5, 0.0, 1.0);
+                    vec3 color = mix(mix(a0, a1, diagonal), mix(b0, b1, diagonal), checker);
+                    vec2 cellEdge = abs(cellUv - 0.5);
+                    float border = 1.0 - smoothstep(0.44, 0.49, max(cellEdge.x, cellEdge.y));
+                    float scratch = step(0.985, fract((position.x + position.z * 0.35) * 1.45));
+                    color += vec3(0.055, 0.048, 0.025) * border;
+                    color += vec3(0.018) * scratch;
+                    return color;
+                }
+
+                float hash21(vec2 p) {
+                    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+                }
+
+                vec2 getBoxUv(vec3 localPosition, vec3 localNormal, int index) {
+                    vec3 size = max(uObjectMax[index] - uObjectMin[index], vec3(0.0001));
+                    vec3 relative = (localPosition - uObjectMin[index]) / size;
+                    vec3 axis = abs(localNormal);
+
+                    if (axis.x > axis.y && axis.x > axis.z) {
+                        return relative.zy;
+                    }
+                    if (axis.y > axis.z) {
+                        return relative.xz;
+                    }
+                    return relative.xy;
+                }
+
+                vec3 getObjectTextureColor(int index, vec3 localPosition, vec3 localNormal) {
+                    vec3 baseColor = uObjectColor[index];
+                    float kind = uObjectTextureKind[index];
+                    vec2 uv = getBoxUv(localPosition, localNormal, index);
+
+                    if (kind < 0.5) {
+                        return baseColor;
+                    }
+
+                    if (kind < 1.5) {
+                        float grain = hash21(floor(uv * 72.0) + float(index) * 17.13);
+                        float broad = hash21(floor(uv * 14.0) + float(index) * 3.91);
+                        float noise = (grain - 0.5) * 0.34 + (broad - 0.5) * 0.16;
+                        return clamp(baseColor + vec3(noise), 0.0, 1.0);
+                    }
+
+                    if (kind < 2.5) {
+                        float checker = mod(floor(uv.x * 8.0) + floor(uv.y * 8.0), 2.0);
+                        vec3 red = vec3(0.80, 0.20, 0.20);
+                        vec3 white = vec3(0.93);
+                        return mix(red, white, checker) * baseColor;
+                    }
+
+                    float wave = sin(uv.x * 12.8 + floor(uv.y * 32.0) * 0.8) * 0.012;
+                    float lineDistance = abs(fract(uv.y * 32.0 + wave) - 0.5);
+                    float stripe = 1.0 - smoothstep(0.455, 0.5, lineDistance);
+                    vec3 waterBase = vec3(0.10, 0.36, 0.54) * max(baseColor, vec3(0.65));
+                    vec3 waterLine = vec3(0.29, 0.64, 0.87);
+                    return mix(waterBase, waterLine, stripe * 0.75);
+                }
+
+                bool intersectBox(vec3 ro, vec3 rd, int index, out float t, out vec3 normal, out vec3 localHit, out vec3 localNormal) {
+                    t = FAR_CLIP;
+                    normal = vec3(0.0, 1.0, 0.0);
+                    localHit = vec3(0.0);
+                    localNormal = vec3(0.0, 1.0, 0.0);
+
+                    vec3 localRo = (uObjectInverse[index] * vec4(ro, 1.0)).xyz;
+                    vec3 localRd = (uObjectInverse[index] * vec4(rd, 0.0)).xyz;
+
+                    if (abs(localRd.x) < 0.00001) localRd.x = localRd.x < 0.0 ? -0.00001 : 0.00001;
+                    if (abs(localRd.y) < 0.00001) localRd.y = localRd.y < 0.0 ? -0.00001 : 0.00001;
+                    if (abs(localRd.z) < 0.00001) localRd.z = localRd.z < 0.0 ? -0.00001 : 0.00001;
+
+                    vec3 invDir = 1.0 / localRd;
+                    vec3 t0 = (uObjectMin[index] - localRo) * invDir;
+                    vec3 t1 = (uObjectMax[index] - localRo) * invDir;
+                    vec3 tSmall = min(t0, t1);
+                    vec3 tBig = max(t0, t1);
+                    float tNear = max(max(tSmall.x, tSmall.y), tSmall.z);
+                    float tFar = min(min(tBig.x, tBig.y), tBig.z);
+
+                    if (tNear > tFar || tFar <= 0.001) return false;
+
+                    t = tNear > 0.001 ? tNear : tFar;
+                    localHit = localRo + localRd * t;
+                    localNormal = vec3(0.0);
+                    float eps = 0.002;
+
+                    if (abs(localHit.x - uObjectMin[index].x) < eps) localNormal = vec3(-1.0, 0.0, 0.0);
+                    else if (abs(localHit.x - uObjectMax[index].x) < eps) localNormal = vec3(1.0, 0.0, 0.0);
+                    else if (abs(localHit.y - uObjectMin[index].y) < eps) localNormal = vec3(0.0, -1.0, 0.0);
+                    else if (abs(localHit.y - uObjectMax[index].y) < eps) localNormal = vec3(0.0, 1.0, 0.0);
+                    else if (abs(localHit.z - uObjectMin[index].z) < eps) localNormal = vec3(0.0, 0.0, -1.0);
+                    else localNormal = vec3(0.0, 0.0, 1.0);
+
+                    normal = normalize(mat3(uObjectWorld[index]) * localNormal);
+                    return true;
+                }
+
+                Hit traceScene(vec3 ro, vec3 rd, bool includeFloor) {
+                    Hit bestHit = makeMiss();
+
+                    for (int i = 0; i < MAX_RAY_OBJECTS; i++) {
+                        if (i >= uObjectCount) break;
+
+                        float t = FAR_CLIP;
+                        vec3 normal = vec3(0.0, 1.0, 0.0);
+                        vec3 localHit = vec3(0.0);
+                        vec3 localNormal = vec3(0.0, 1.0, 0.0);
+                        bool hitObject = intersectBox(ro, rd, i, t, normal, localHit, localNormal);
+
+                        if (hitObject && t < bestHit.t) {
+                            bestHit.t = t;
+                            bestHit.hit = 1.0;
+                            bestHit.kind = 0.0;
+                            bestHit.position = ro + rd * t;
+                            bestHit.normal = normal;
+                            bestHit.color = getObjectTextureColor(i, localHit, localNormal);
+                            bestHit.roughness = uObjectMaterial[i].x;
+                            bestHit.metalness = uObjectMaterial[i].y;
+                        }
+                    }
+
+                    if (includeFloor && abs(rd.y) > 0.00001) {
+                        float floorT = (uFloorY - ro.y) / rd.y;
+                        if (floorT > 0.001 && floorT < bestHit.t) {
+                            vec3 p = ro + rd * floorT;
+                            bestHit.t = floorT;
+                            bestHit.hit = 1.0;
+                            bestHit.kind = 2.0;
+                            bestHit.position = p;
+                            bestHit.normal = vec3(0.0, 1.0, 0.0);
+                            bestHit.color = getFloorColor(p);
+                            bestHit.roughness = 0.48;
+                            bestHit.metalness = 0.06;
+                        }
+                    }
+
+                    return bestHit;
+                }
+
+                float getPointShadow(vec3 point, vec3 lightPosition) {
+                    vec3 toLight = lightPosition - point;
+                    float maxDistance = length(toLight);
+                    if (maxDistance < 0.001) return 1.0;
+
+                    vec3 direction = toLight / maxDistance;
+                    Hit h = traceScene(point + direction * 0.045, direction, false);
+                    return h.hit > 0.5 && h.t < maxDistance - 0.08 ? 0.16 : 1.0;
+                }
+
+                float getDirectionalShadow(vec3 point, vec3 toLightDirection) {
+                    Hit h = traceScene(point + toLightDirection * 0.045, toLightDirection, false);
+                    return h.hit > 0.5 ? 0.16 : 1.0;
+                }
+
+                vec3 shadeDirect(Hit hit, vec3 viewDir) {
+                    vec3 color = hit.color * (0.08 + uAmbientIntensity * 0.12);
+
+                    for (int i = 0; i < MAX_RAY_LIGHTS; i++) {
+                        if (i >= uLightCount) break;
+
+                        float kind = uLightKind[i];
+                        vec3 lightVector = uLightPosition[i] - hit.position;
+                        float distanceToLight = length(lightVector);
+                        vec3 lightDirection = kind < 0.5
+                            ? normalize(-uLightDirection[i])
+                            : lightVector / max(distanceToLight, 0.001);
+                        float ndotl = max(dot(hit.normal, lightDirection), 0.0);
+                        float shadow = kind < 0.5
+                            ? getDirectionalShadow(hit.position + hit.normal * 0.025, lightDirection)
+                            : getPointShadow(hit.position + hit.normal * 0.025, uLightPosition[i]);
+                        float attenuation = kind < 0.5 ? 1.0 : 1.0 / (1.0 + 0.035 * distanceToLight * distanceToLight);
+                        float intensity = uLightIntensity[i] * (kind < 0.5 ? 0.9 : 0.18);
+
+                        vec3 halfVector = normalize(lightDirection + viewDir);
+                        float specPower = mix(80.0, 18.0, clamp(hit.roughness, 0.0, 1.0));
+                        float specular = pow(max(dot(hit.normal, halfVector), 0.0), specPower);
+                        float specStrength = mix(0.04, 0.62, clamp(hit.metalness, 0.0, 1.0));
+                        vec3 diffuse = hit.color * ndotl * (1.0 - hit.metalness * 0.55);
+
+                        color += shadow * attenuation * intensity * uLightColor[i] * (diffuse + specular * specStrength);
+                    }
+
+                    return color;
+                }
+
+                vec3 getBackground(vec3 rd) {
+                    float t = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+                    return mix(vec3(0.035, 0.04, 0.052), vec3(0.12, 0.135, 0.155), t);
+                }
+
+                vec3 traceRay(vec3 ro, vec3 rd) {
+                    Hit hit = traceScene(ro, rd, true);
+                    if (hit.hit < 0.5) {
+                        return getBackground(rd);
+                    }
+
+                    vec3 viewDir = normalize(-rd);
+                    vec3 color = shadeDirect(hit, viewDir);
+                    float reflectionAmount = clamp(hit.metalness * 0.55 + (1.0 - hit.roughness) * 0.16, 0.0, 0.68);
+
+                    if (uReflectionBounces > 0 && reflectionAmount > 0.025) {
+                        vec3 reflectedDirection = normalize(reflect(rd, hit.normal));
+                        Hit reflectedHit = traceScene(hit.position + hit.normal * 0.045, reflectedDirection, true);
+                        vec3 reflectedColor = reflectedHit.hit > 0.5
+                            ? shadeDirect(reflectedHit, normalize(-reflectedDirection))
+                            : getBackground(reflectedDirection);
+                        color = mix(color, reflectedColor, reflectionAmount);
+                    }
+
+                    float fogAmount = smoothstep(uFogNear, uFogFar, hit.t);
+                    return mix(color, uFogColor, fogAmount * 0.62);
+                }
+
+                void main() {
+                    vec2 pixel = vUv * 2.0 - 1.0;
+                    pixel.x *= uCameraAspect;
+                    vec3 rayDirection = normalize(
+                        uCameraForward +
+                        pixel.x * uCameraRight * uCameraTanHalfFov +
+                        pixel.y * uCameraUp * uCameraTanHalfFov
+                    );
+
+                    vec3 color = traceRay(uCameraPosition, rayDirection);
+                    color = color / (color + vec3(1.0));
+                    color = pow(color, vec3(1.0 / 2.2));
+                    gl_FragColor = vec4(color, 1.0);
+                }
+            `
+        });
+
+        const rayTracingScene = new THREE.Scene();
+        const rayTracingCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+        const rayTracingQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), rayTracingMaterial);
+        rayTracingQuad.frustumCulled = false;
+        rayTracingScene.add(rayTracingQuad);
+
+        function setLoading(message) {
+            if (message) {
+                loadingElement.textContent = message;
+                loadingElement.classList.remove('hidden');
+            } else {
+                loadingElement.classList.add('hidden');
+            }
+        }
+
+        let renderModeApplyToken = 0;
+        function requestRenderModeApply(message = 'Đang chuyển chế độ render...') {
+            const token = ++renderModeApplyToken;
+            setLoading(message);
+
+            requestAnimationFrame(() => {
+                if (token !== renderModeApplyToken) return;
+
+                applyRenderMode();
+                if (renderModeConfig.mode === 'Ray Tracing') {
+                    updateRayTracingUniforms();
+                    renderer.compile(rayTracingScene, rayTracingCamera);
+                }
+
+                requestAnimationFrame(() => {
+                    if (token === renderModeApplyToken) {
+                        setLoading(null);
+                    }
+                });
+            });
+        }
+
+        function resizeRendererForMode() {
+            const pixelRatio = renderModeConfig.mode === 'Ray Tracing'
+                ? Math.min(window.devicePixelRatio, 1.15)
+                : window.devicePixelRatio;
+            renderer.setPixelRatio(pixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.getDrawingBufferSize(rayTracingUniforms.uResolution.value);
+        }
 
         function clamp(value, min, max) {
             return Math.min(Math.max(value, min), max);
@@ -383,21 +879,43 @@
         makeOverlayPanel(diagramPanel);
 
         function getEditableMeshes() {
-            return objects.filter(object => object && !object.userData.isLightSource);
+            return objects.filter(Boolean);
         }
 
         function getVisualizedLights() {
-            const pointLights = objects
-                .filter(object => object.userData.isLightSource && object.userData.parentLight)
-                .map(object => object.userData.parentLight);
-
-            return [dirLight, rectLight, ...pointLights].filter((light, index, list) => {
+            return [dirLight, rectLight].filter((light, index, list) => {
                 return light && light.visible !== false && list.indexOf(light) === index;
             });
         }
 
+        function getRasterShadowLights() {
+            return [dirLight].filter(light => light && light.visible !== false && light.castShadow);
+        }
+
         function getLightWorldPosition(light) {
             return light.getWorldPosition(new THREE.Vector3());
+        }
+
+        function getLightTravelDirection(light) {
+            if (light.isDirectionalLight) {
+                const lightPosition = getLightWorldPosition(light);
+                const targetPosition = light.target.getWorldPosition(new THREE.Vector3());
+                return targetPosition.sub(lightPosition).normalize();
+            }
+
+            return new THREE.Vector3(0, -1, 0);
+        }
+
+        function getDirectionalFloorIntersection(point, direction, floorY = plane.position.y + 0.006) {
+            if (Math.abs(direction.y) < 0.00001) return null;
+
+            const distanceScale = (floorY - point.y) / direction.y;
+            if (distanceScale <= 0.001) return null;
+
+            const floorPoint = point.clone().add(direction.clone().multiplyScalar(distanceScale));
+            return Number.isFinite(floorPoint.x) && Number.isFinite(floorPoint.y) && Number.isFinite(floorPoint.z)
+                ? floorPoint
+                : null;
         }
 
         function getVisualizationColor(index) {
@@ -405,15 +923,149 @@
             return colors[index % colors.length];
         }
 
-        function getMeshesSceneBox(meshes) {
-            const box = new THREE.Box3();
-            meshes.forEach(mesh => box.expandByObject(mesh));
-            return box;
+        function getMeshWorldVertices(mesh, maxVertices = 600) {
+            const position = mesh.geometry && mesh.geometry.attributes && mesh.geometry.attributes.position;
+            if (!position) {
+                return [mesh.getWorldPosition(new THREE.Vector3())];
+            }
+
+            const vertices = [];
+            const step = Math.max(1, Math.ceil(position.count / maxVertices));
+
+            for (let i = 0; i < position.count; i += step) {
+                vertices.push(new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrixWorld));
+            }
+
+            return vertices;
         }
 
-        function getVisualizationCameraPosition(center, radius = 1) {
-            const distance = Math.max(6, radius * 2.8);
-            return center.clone().add(new THREE.Vector3(-0.58, 0.36, 0.74).normalize().multiplyScalar(distance));
+        function getMeshWorldCenter(mesh) {
+            if (mesh.geometry && !mesh.geometry.boundingSphere) {
+                mesh.geometry.computeBoundingSphere();
+            }
+
+            if (mesh.geometry && mesh.geometry.boundingSphere) {
+                return mesh.geometry.boundingSphere.center.clone().applyMatrix4(mesh.matrixWorld);
+            }
+
+            return mesh.getWorldPosition(new THREE.Vector3());
+        }
+
+        function getMeshesVisualizationBounds(meshes) {
+            const points = meshes.flatMap(mesh => getMeshWorldVertices(mesh, 300));
+            if (points.length === 0) {
+                return { center: new THREE.Vector3(), radius: 1 };
+            }
+
+            const center = points.reduce((sum, point) => sum.add(point), new THREE.Vector3()).divideScalar(points.length);
+            const radius = Math.max(...points.map(point => point.distanceTo(center)), 1);
+            return { center, radius };
+        }
+
+        function getMeshWireGeometry(mesh) {
+            if (mesh.userData.visualizationWireSource !== mesh.geometry) {
+                if (mesh.userData.visualizationWireGeometry) {
+                    mesh.userData.visualizationWireGeometry.dispose();
+                }
+
+                mesh.userData.visualizationWireGeometry = new THREE.WireframeGeometry(mesh.geometry);
+                mesh.userData.visualizationWireSource = mesh.geometry;
+            }
+
+            return mesh.userData.visualizationWireGeometry;
+        }
+
+        function disposeMeshVisualizationCache(mesh) {
+            if (mesh.userData.visualizationWireGeometry) {
+                mesh.userData.visualizationWireGeometry.dispose();
+                delete mesh.userData.visualizationWireGeometry;
+                delete mesh.userData.visualizationWireSource;
+            }
+        }
+
+        function getMeshWorldWireSegments(mesh, maxSegments = 220) {
+            const wireGeometry = getMeshWireGeometry(mesh);
+            const position = wireGeometry.attributes.position;
+            if (!position) return [];
+
+            const segments = [];
+            const segmentCount = Math.floor(position.count / 2);
+            const step = Math.max(1, Math.ceil(segmentCount / maxSegments));
+
+            for (let segmentIndex = 0; segmentIndex < segmentCount; segmentIndex += step) {
+                const aIndex = segmentIndex * 2;
+                const bIndex = aIndex + 1;
+                const a = new THREE.Vector3().fromBufferAttribute(position, aIndex).applyMatrix4(mesh.matrixWorld);
+                const b = new THREE.Vector3().fromBufferAttribute(position, bIndex).applyMatrix4(mesh.matrixWorld);
+                segments.push([a, b]);
+            }
+
+            return segments;
+        }
+
+        function getMeshSamplePoints(mesh, count) {
+            const center = getMeshWorldCenter(mesh);
+            const vertices = getMeshWorldVertices(mesh, Math.max(count * 12, 80));
+            const samples = [center];
+
+            if (vertices.length === 0 || count <= 1) {
+                return samples.slice(0, count);
+            }
+
+            const step = Math.max(1, Math.floor(vertices.length / Math.max(count - 1, 1)));
+            for (let i = 0; samples.length < count && i < vertices.length; i += step) {
+                if (vertices[i].distanceTo(center) > 0.001) {
+                    samples.push(vertices[i]);
+                }
+            }
+
+            let fallbackIndex = 0;
+            while (samples.length < count && vertices.length > 0) {
+                samples.push(vertices[fallbackIndex % vertices.length]);
+                fallbackIndex += 7;
+            }
+
+            return samples.slice(0, count);
+        }
+
+        function getRayFloorIntersection(source, throughPoint, floorY = plane.position.y + 0.006) {
+            const direction = throughPoint.clone().sub(source);
+
+            if (direction.lengthSq() < 0.000001 || Math.abs(direction.y) < 0.00001) {
+                return null;
+            }
+
+            const distanceScale = (floorY - source.y) / direction.y;
+            if (distanceScale <= 1.001) {
+                return null;
+            }
+
+            const floorPoint = source.clone().add(direction.multiplyScalar(distanceScale));
+            return Number.isFinite(floorPoint.x) && Number.isFinite(floorPoint.y) && Number.isFinite(floorPoint.z)
+                ? floorPoint
+                : null;
+        }
+
+        function getFixedVisualizationSources(center, radius = 1) {
+            const fallbackDirections = [
+                new THREE.Vector3(-0.58, 0.36, 0.74).normalize(),
+                new THREE.Vector3(0.58, 0.72, 0.36).normalize()
+            ];
+            return [rectLight, dirLight]
+                .filter(light => light && light.visible !== false)
+                .map((light, index) => {
+                    const position = getLightWorldPosition(light);
+
+                    if (position.distanceTo(center) < 0.001) {
+                        position.add(fallbackDirections[index].multiplyScalar(Math.max(0.2, radius * 0.05)));
+                    }
+
+                    return {
+                        light,
+                        position,
+                        color: light.color.getHex()
+                    };
+                });
         }
 
         function createWorldPlaneMesh(corners, color = 0x2cc9ff) {
@@ -499,21 +1151,6 @@
             return marker;
         }
 
-        function getBoxCorners(box) {
-            const min = box.min;
-            const max = box.max;
-            return [
-                new THREE.Vector3(min.x, min.y, min.z),
-                new THREE.Vector3(max.x, min.y, min.z),
-                new THREE.Vector3(max.x, max.y, min.z),
-                new THREE.Vector3(min.x, max.y, min.z),
-                new THREE.Vector3(min.x, min.y, max.z),
-                new THREE.Vector3(max.x, min.y, max.z),
-                new THREE.Vector3(max.x, max.y, max.z),
-                new THREE.Vector3(min.x, max.y, max.z)
-            ];
-        }
-
         function getVisualizationBasis(source, target) {
             const forward = target.clone().sub(source).normalize();
             const worldUp = Math.abs(forward.dot(new THREE.Vector3(0, 1, 0))) > 0.95
@@ -525,16 +1162,10 @@
             return { forward, right, up };
         }
 
-        function projectPointToPlane(source, point, planePoint, planeNormal) {
-            const direction = point.clone().sub(source);
-            const denominator = direction.dot(planeNormal);
-
-            if (Math.abs(denominator) < 0.0001) {
-                return null;
-            }
-
-            const distance = planePoint.clone().sub(source).dot(planeNormal) / denominator;
-            return source.clone().add(direction.multiplyScalar(distance));
+        function projectPointAlongDirectionToPlane(point, planePoint, direction) {
+            const normal = direction.clone().normalize();
+            const distance = point.clone().sub(planePoint).dot(normal);
+            return point.clone().sub(normal.multiplyScalar(distance));
         }
 
         function getHitNormal(hit) {
@@ -543,28 +1174,76 @@
                 return hit.face.normal.clone().applyNormalMatrix(normalMatrix).normalize();
             }
 
-            const center = new THREE.Box3().setFromObject(hit.object).getCenter(new THREE.Vector3());
+            const center = getMeshWorldCenter(hit.object);
             return hit.point.clone().sub(center).normalize();
         }
 
-        function getSampleOffsets(count, radius) {
-            const offsets = [{ x: 0, y: 0 }];
-            const spread = radius * 0.55;
-
-            if (count >= 3) {
-                offsets.push({ x: -spread, y: 0 }, { x: spread, y: 0 });
-            }
-            if (count >= 5) {
-                offsets.push({ x: 0, y: -spread }, { x: 0, y: spread });
-            }
-            if (count >= 7) {
-                offsets.push({ x: -spread, y: -spread }, { x: spread, y: spread });
-            }
-            if (count >= 9) {
-                offsets.push({ x: -spread, y: spread }, { x: spread, y: -spread });
+        function getMaterialColor(mesh) {
+            if (mesh.material && mesh.material.color) {
+                return mesh.material.color;
             }
 
-            return offsets.slice(0, count);
+            return new THREE.Color(0xffffff);
+        }
+
+        function updateRayTracingUniforms() {
+            const drawingSize = renderer.getDrawingBufferSize(new THREE.Vector2());
+            rayTracingUniforms.uResolution.value.copy(drawingSize);
+            rayTracingUniforms.uCameraPosition.value.copy(camera.getWorldPosition(new THREE.Vector3()));
+            camera.getWorldDirection(rayTracingUniforms.uCameraForward.value);
+            rayTracingUniforms.uCameraRight.value.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+            rayTracingUniforms.uCameraUp.value.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+            rayTracingUniforms.uCameraTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
+            rayTracingUniforms.uCameraAspect.value = camera.aspect;
+            rayTracingUniforms.uAmbientIntensity.value = ambientLight.intensity;
+            rayTracingUniforms.uReflectionBounces.value = renderModeConfig.reflectionBounces;
+            rayTracingUniforms.uFloorY.value = plane.position.y + 0.006;
+            rayTracingUniforms.uFogColor.value.copy(scene.background);
+            rayTracingUniforms.uFogNear.value = scene.fog ? scene.fog.near : 1000;
+            rayTracingUniforms.uFogFar.value = scene.fog ? scene.fog.far : 1000;
+
+            const traceObjects = getEditableMeshes().slice(0, MAX_RAY_OBJECTS);
+            rayTracingUniforms.uObjectCount.value = traceObjects.length;
+
+            traceObjects.forEach((mesh, index) => {
+                mesh.updateMatrixWorld(true);
+
+                if (!mesh.geometry.boundingBox) {
+                    mesh.geometry.computeBoundingBox();
+                }
+                if (!mesh.geometry.boundingSphere) {
+                    mesh.geometry.computeBoundingSphere();
+                }
+
+                rayTracingUniforms.uObjectWorld.value[index].copy(mesh.matrixWorld);
+                rayTracingUniforms.uObjectInverse.value[index].copy(mesh.matrixWorld).invert();
+                rayTracingUniforms.uObjectMin.value[index].copy(mesh.geometry.boundingBox.min);
+                rayTracingUniforms.uObjectMax.value[index].copy(mesh.geometry.boundingBox.max);
+
+                const material = mesh.material;
+                const color = getMaterialColor(mesh);
+                rayTracingUniforms.uObjectColor.value[index].setRGB(color.r, color.g, color.b);
+                rayTracingUniforms.uObjectMaterial.value[index].set(
+                    material && material.roughness !== undefined ? material.roughness : 0.55,
+                    material && material.metalness !== undefined ? material.metalness : 0.0,
+                    material && material.opacity !== undefined ? material.opacity : 1.0
+                );
+                rayTracingUniforms.uObjectTextureKind.value[index] =
+                    material && material.userData && material.userData.rayTextureKind
+                        ? material.userData.rayTextureKind
+                        : 0;
+            });
+
+            const lights = getVisualizedLights().slice(0, MAX_RAY_LIGHTS);
+            rayTracingUniforms.uLightCount.value = lights.length;
+
+            lights.forEach((light, index) => {
+                rayTracingUniforms.uLightKind.value[index] = light.isDirectionalLight ? 0 : 1;
+                rayTracingUniforms.uLightPosition.value[index].copy(getLightWorldPosition(light));
+                rayTracingUniforms.uLightDirection.value[index].copy(getLightTravelDirection(light));
+                rayTracingUniforms.uLightColor.value[index].setRGB(light.color.r, light.color.g, light.color.b);
+                rayTracingUniforms.uLightIntensity.value[index] = light.intensity || 0;
+            });
         }
 
         function removeRasterWireframe(mesh) {
@@ -580,7 +1259,7 @@
             const visible = renderModeConfig.showVisualization && renderModeConfig.mode === 'Rasterization';
 
             rasterWireframes.forEach((wireframe, mesh) => {
-                if (!objects.includes(mesh) || mesh.userData.isLightSource) {
+                if (!objects.includes(mesh)) {
                     removeRasterWireframe(mesh);
                 } else {
                     wireframe.visible = visible;
@@ -618,107 +1297,141 @@
             const meshes = getEditableMeshes();
             if (meshes.length === 0) return;
 
-            const sceneBox = getMeshesSceneBox(meshes);
-            const center = sceneBox.getCenter(new THREE.Vector3());
-            const size = sceneBox.getSize(new THREE.Vector3());
-            const radius = Math.max(size.length() * 0.5, 1);
-            const source = getVisualizationCameraPosition(center, radius);
-            const basis = getVisualizationBasis(source, center);
-            const screenDistance = source.distanceTo(center) * 0.46;
-            let screenCenter = source.clone().add(basis.forward.clone().multiplyScalar(screenDistance));
+            const sceneBounds = getMeshesVisualizationBounds(meshes);
+            const center = sceneBounds.center;
+            const radius = sceneBounds.radius;
+            const objectWireData = meshes
+                .map((mesh, meshIndex) => ({
+                    mesh,
+                    meshIndex,
+                    segments: getMeshWorldWireSegments(mesh),
+                    samplePoints: getMeshSamplePoints(mesh, 10)
+                }))
+                .filter(item => item.segments.length > 0);
+            if (objectWireData.length === 0) return;
 
-            const objectCorners = meshes.map((mesh, meshIndex) => {
-                const corners = getBoxCorners(new THREE.Box3().setFromObject(mesh));
-                return { mesh, meshIndex, corners };
-            });
+            const shadowLights = getRasterShadowLights();
 
-            const projectedByMesh = objectCorners.map(item => ({
-                ...item,
-                projected: item.corners.map(corner => projectPointToPlane(source, corner, screenCenter, basis.forward))
-            }));
+            shadowLights.forEach((light, sourceIndex) => {
+                const sourceColor = light.color.getHex();
+                const lightDirection = getLightTravelDirection(light);
+                if (lightDirection.lengthSq() < 0.0001) return;
 
-            const projectionCoords = projectedByMesh.flatMap(item => {
-                return item.projected
-                    .filter(Boolean)
-                    .map(point => {
-                        const offset = point.clone().sub(screenCenter);
-                        return {
-                            x: offset.dot(basis.right),
-                            y: offset.dot(basis.up)
-                        };
+                const basis = getVisualizationBasis(
+                    center.clone().sub(lightDirection.clone().multiplyScalar(1)),
+                    center
+                );
+                const screenDistance = Math.max(radius * 1.35, 2.2);
+                let screenCenter = center.clone().sub(lightDirection.clone().multiplyScalar(screenDistance));
+
+                const projectedByMesh = objectWireData.map(item => ({
+                    ...item,
+                    projectedSegments: item.segments.map(segment => segment.map(point => {
+                        return projectPointAlongDirectionToPlane(point, screenCenter, lightDirection);
+                    })),
+                    projectedSamplePoints: item.samplePoints.map(point => ({
+                        world: point,
+                        projected: projectPointAlongDirectionToPlane(point, screenCenter, lightDirection)
+                    })),
+                    floorShadowSegments: item.segments.map(segment => segment.map(point => {
+                        return getDirectionalFloorIntersection(point, lightDirection);
+                    }))
+                }));
+
+                const projectionCoords = projectedByMesh.flatMap(item => {
+                    return item.projectedSegments.flat()
+                        .filter(Boolean)
+                        .map(point => {
+                            const offset = point.clone().sub(screenCenter);
+                            return {
+                                x: offset.dot(basis.right),
+                                y: offset.dot(basis.up)
+                            };
+                        });
+                });
+
+                if (projectionCoords.length === 0) return;
+
+                const minX = Math.min(...projectionCoords.map(coord => coord.x));
+                const maxX = Math.max(...projectionCoords.map(coord => coord.x));
+                const minY = Math.min(...projectionCoords.map(coord => coord.y));
+                const maxY = Math.max(...projectionCoords.map(coord => coord.y));
+                const padding = Math.max(0.45, radius * 0.15);
+                const midX = (minX + maxX) * 0.5;
+                const midY = (minY + maxY) * 0.5;
+                const halfWidth = Math.max((maxX - minX) * 0.5 + padding, 1.4);
+                const halfHeight = Math.max((maxY - minY) * 0.5 + padding, 0.9);
+
+                screenCenter = screenCenter
+                    .add(basis.right.clone().multiplyScalar(midX))
+                    .add(basis.up.clone().multiplyScalar(midY));
+
+                projectedByMesh.forEach(item => {
+                    item.projectedSegments = item.segments.map(segment => segment.map(point => {
+                        return projectPointAlongDirectionToPlane(point, screenCenter, lightDirection);
+                    }));
+                    item.projectedSamplePoints = item.samplePoints.map(point => ({
+                        world: point,
+                        projected: projectPointAlongDirectionToPlane(point, screenCenter, lightDirection)
+                    }));
+                    item.floorShadowSegments = item.segments.map(segment => segment.map(point => {
+                        return getDirectionalFloorIntersection(point, lightDirection);
+                    }));
+                });
+
+                const topLeft = screenCenter.clone().add(basis.right.clone().multiplyScalar(-halfWidth)).add(basis.up.clone().multiplyScalar(halfHeight));
+                const topRight = screenCenter.clone().add(basis.right.clone().multiplyScalar(halfWidth)).add(basis.up.clone().multiplyScalar(halfHeight));
+                const bottomRight = screenCenter.clone().add(basis.right.clone().multiplyScalar(halfWidth)).add(basis.up.clone().multiplyScalar(-halfHeight));
+                const bottomLeft = screenCenter.clone().add(basis.right.clone().multiplyScalar(-halfWidth)).add(basis.up.clone().multiplyScalar(-halfHeight));
+
+                const lightMarkerPosition = screenCenter.clone().sub(lightDirection.clone().multiplyScalar(Math.max(radius * 0.45, 0.7)));
+                rasterVisualizationGroup.add(createCameraMarker(lightMarkerPosition, center, sourceColor));
+                rasterVisualizationGroup.add(createWorldPlaneMesh([topLeft, topRight, bottomRight, bottomLeft], sourceColor));
+                rasterVisualizationGroup.add(createLine([topLeft, topRight, bottomRight, bottomLeft, topLeft], sourceColor, 0.86));
+
+                for (let i = 1; i < 6; i++) {
+                    const x = -halfWidth + (halfWidth * 2 / 6) * i;
+                    const a = screenCenter.clone().add(basis.right.clone().multiplyScalar(x)).add(basis.up.clone().multiplyScalar(-halfHeight));
+                    const b = screenCenter.clone().add(basis.right.clone().multiplyScalar(x)).add(basis.up.clone().multiplyScalar(halfHeight));
+                    rasterVisualizationGroup.add(createLine([a, b], sourceColor, 0.16));
+                }
+
+                for (let i = 1; i < 4; i++) {
+                    const y = -halfHeight + (halfHeight * 2 / 4) * i;
+                    const a = screenCenter.clone().add(basis.right.clone().multiplyScalar(-halfWidth)).add(basis.up.clone().multiplyScalar(y));
+                    const b = screenCenter.clone().add(basis.right.clone().multiplyScalar(halfWidth)).add(basis.up.clone().multiplyScalar(y));
+                    rasterVisualizationGroup.add(createLine([a, b], sourceColor, 0.16));
+                }
+
+                projectedByMesh.forEach(({ projectedSegments, projectedSamplePoints, floorShadowSegments, meshIndex }) => {
+                    const color = getVisualizationColor(meshIndex + sourceIndex * 2);
+
+                    projectedSegments.forEach(([a, b]) => {
+                        if (a && b) {
+                            rasterVisualizationGroup.add(createLine([a, b], color, 0.72));
+                        }
                     });
-            });
 
-            if (projectionCoords.length === 0) return;
+                    floorShadowSegments.forEach(([a, b]) => {
+                        if (a && b) {
+                            rasterVisualizationGroup.add(createLine([a, b], sourceColor, 0.36));
+                        }
+                    });
 
-            const minX = Math.min(...projectionCoords.map(coord => coord.x));
-            const maxX = Math.max(...projectionCoords.map(coord => coord.x));
-            const minY = Math.min(...projectionCoords.map(coord => coord.y));
-            const maxY = Math.max(...projectionCoords.map(coord => coord.y));
-            const padding = Math.max(0.45, radius * 0.15);
-            const midX = (minX + maxX) * 0.5;
-            const midY = (minY + maxY) * 0.5;
-            const halfWidth = Math.max((maxX - minX) * 0.5 + padding, 1.4);
-            const halfHeight = Math.max((maxY - minY) * 0.5 + padding, 0.9);
+                    projectedSamplePoints.forEach(({ world, projected }) => {
+                        if (!projected) return;
 
-            screenCenter = screenCenter
-                .add(basis.right.clone().multiplyScalar(midX))
-                .add(basis.up.clone().multiplyScalar(midY));
+                        const floorPoint = getDirectionalFloorIntersection(world, lightDirection);
+                        const rayPoints = floorPoint
+                            ? [projected, world, floorPoint]
+                            : [projected, world];
 
-            projectedByMesh.forEach(item => {
-                item.projected = item.corners.map(corner => projectPointToPlane(source, corner, screenCenter, basis.forward));
-            });
-
-            const topLeft = screenCenter.clone().add(basis.right.clone().multiplyScalar(-halfWidth)).add(basis.up.clone().multiplyScalar(halfHeight));
-            const topRight = screenCenter.clone().add(basis.right.clone().multiplyScalar(halfWidth)).add(basis.up.clone().multiplyScalar(halfHeight));
-            const bottomRight = screenCenter.clone().add(basis.right.clone().multiplyScalar(halfWidth)).add(basis.up.clone().multiplyScalar(-halfHeight));
-            const bottomLeft = screenCenter.clone().add(basis.right.clone().multiplyScalar(-halfWidth)).add(basis.up.clone().multiplyScalar(-halfHeight));
-
-            rasterVisualizationGroup.add(createCameraMarker(source, center, 0xffffff));
-            rasterVisualizationGroup.add(createWorldPlaneMesh([topLeft, topRight, bottomRight, bottomLeft], 0x2cc9ff));
-            rasterVisualizationGroup.add(createLine([topLeft, topRight, bottomRight, bottomLeft, topLeft], 0x8de7ff, 0.95));
-
-            for (let i = 1; i < 6; i++) {
-                const x = -halfWidth + (halfWidth * 2 / 6) * i;
-                const a = screenCenter.clone().add(basis.right.clone().multiplyScalar(x)).add(basis.up.clone().multiplyScalar(-halfHeight));
-                const b = screenCenter.clone().add(basis.right.clone().multiplyScalar(x)).add(basis.up.clone().multiplyScalar(halfHeight));
-                rasterVisualizationGroup.add(createLine([a, b], 0x8de7ff, 0.22));
-            }
-
-            for (let i = 1; i < 4; i++) {
-                const y = -halfHeight + (halfHeight * 2 / 4) * i;
-                const a = screenCenter.clone().add(basis.right.clone().multiplyScalar(-halfWidth)).add(basis.up.clone().multiplyScalar(y));
-                const b = screenCenter.clone().add(basis.right.clone().multiplyScalar(halfWidth)).add(basis.up.clone().multiplyScalar(y));
-                rasterVisualizationGroup.add(createLine([a, b], 0x8de7ff, 0.22));
-            }
-
-            const projectedEdges = [
-                [0, 1], [1, 2], [2, 3], [3, 0],
-                [4, 5], [5, 6], [6, 7], [7, 4],
-                [0, 4], [1, 5], [2, 6], [3, 7]
-            ];
-
-            projectedByMesh.forEach(({ corners, projected, meshIndex }) => {
-                const color = getVisualizationColor(meshIndex);
-
-                corners.forEach((corner, index) => {
-                    if (!projected[index]) return;
-                    rasterVisualizationGroup.add(createLine([source, projected[index], corner], 0x69f0ae, 0.18));
-                    rasterVisualizationGroup.add(createMarker(projected[index], color, 0.032));
-                });
-
-                projectedEdges.forEach(([a, b]) => {
-                    if (projected[a] && projected[b]) {
-                        rasterVisualizationGroup.add(createLine([projected[a], projected[b]], color, 0.78));
-                    }
-                });
-            });
-
-            getVisualizedLights().forEach(light => {
-                const lightPosition = getLightWorldPosition(light);
-                meshes.forEach(mesh => {
-                    const meshCenter = new THREE.Box3().setFromObject(mesh).getCenter(new THREE.Vector3());
-                    rasterVisualizationGroup.add(createLine([lightPosition, meshCenter], light.color.getHex(), 0.28));
+                        rasterVisualizationGroup.add(createLine(rayPoints, sourceColor, 0.24));
+                        rasterVisualizationGroup.add(createMarker(projected, color, 0.032));
+                        if (floorPoint) {
+                            rasterVisualizationGroup.add(createMarker(floorPoint, sourceColor, 0.026));
+                        }
+                    });
                 });
             });
         }
@@ -734,88 +1447,105 @@
             const lights = getVisualizedLights();
             if (traceObjects.length === 0) return;
 
-            const sceneBox = getMeshesSceneBox(traceObjects);
-            const center = sceneBox.getCenter(new THREE.Vector3());
-            const size = sceneBox.getSize(new THREE.Vector3());
-            const radius = Math.max(size.length() * 0.5, 1);
-            const source = getVisualizationCameraPosition(center, radius);
-            const basis = getVisualizationBasis(source, center);
+            const sceneBounds = getMeshesVisualizationBounds(traceObjects);
+            const center = sceneBounds.center;
+            const radius = sceneBounds.radius;
+            const raySources = getFixedVisualizationSources(center, radius);
 
-            rayTracingVisualizationGroup.add(createCameraMarker(source, center, 0xffffff));
+            raySources.forEach((sourceInfo, sourceIndex) => {
+                const source = sourceInfo.position;
+                const sourceColor = sourceInfo.color;
 
-            traceObjects.forEach((mesh, meshIndex) => {
-                const box = new THREE.Box3().setFromObject(mesh);
-                const objectCenter = box.getCenter(new THREE.Vector3());
-                const objectSize = box.getSize(new THREE.Vector3());
-                const objectRadius = Math.max(objectSize.x, objectSize.y, objectSize.z, 1);
-                const offsets = getSampleOffsets(renderModeConfig.primaryRayCount, objectRadius * 0.35);
-                const objectColor = getVisualizationColor(meshIndex);
-                let mainHit = null;
-                let mainDirection = null;
+                rayTracingVisualizationGroup.add(createCameraMarker(source, center, sourceColor));
 
-                offsets.forEach((offset, index) => {
-                    const targetPoint = objectCenter.clone()
-                        .add(basis.right.clone().multiplyScalar(offset.x))
-                        .add(basis.up.clone().multiplyScalar(offset.y));
-                    const direction = targetPoint.clone().sub(source).normalize();
+                traceObjects.forEach((mesh, meshIndex) => {
+                    const samplePoints = getMeshSamplePoints(mesh, renderModeConfig.primaryRayCount);
+                    const objectColor = getVisualizationColor(meshIndex + sourceIndex * 2);
+                    let mainHit = null;
+                    let mainDirection = null;
 
-                    visualizationRaycaster.set(source, direction);
-                    visualizationRaycaster.far = 100;
-                    const hits = visualizationRaycaster.intersectObjects([...traceObjects, plane], false)
-                        .filter(hit => hit.distance > 0.05);
-                    const hit = hits[0];
-                    const endPoint = hit ? hit.point : source.clone().add(direction.clone().multiplyScalar(12));
-                    const opacity = hit && hit.object === mesh ? (index === 0 ? 0.9 : 0.42) : 0.16;
+                    samplePoints.forEach((targetPoint, index) => {
+                        const direction = targetPoint.clone().sub(source).normalize();
 
-                    rayTracingVisualizationGroup.add(createLine([source, endPoint], hit && hit.object === mesh ? 0x2cc9ff : objectColor, opacity));
+                        visualizationRaycaster.set(source, direction);
+                        visualizationRaycaster.far = 100;
+                        const hits = visualizationRaycaster.intersectObjects([...traceObjects, plane], false)
+                            .filter(hit => hit.distance > 0.05);
+                        const hit = hits[0];
+                        const floorPoint = hit
+                            ? getRayFloorIntersection(source, hit.point)
+                            : getRayFloorIntersection(source, targetPoint);
+                        const endPoint = hit
+                            ? hit.point
+                            : (floorPoint || source.clone().add(direction.clone().multiplyScalar(12)));
+                        const opacity = hit && hit.object === mesh ? (index === 0 ? 0.86 : 0.36) : 0.14;
+                        const rayPoints = floorPoint && hit
+                            ? [source, hit.point, floorPoint]
+                            : [source, endPoint];
 
-                    if (index === 0 && hit) {
-                        mainHit = hit;
-                        mainDirection = direction;
+                        rayTracingVisualizationGroup.add(createLine(rayPoints, hit && hit.object === mesh ? sourceColor : objectColor, opacity));
+                        if (floorPoint) {
+                            rayTracingVisualizationGroup.add(createMarker(floorPoint, sourceColor, 0.026));
+                        }
+
+                        if (hit && hit.object === mesh && (!mainHit || index === 0)) {
+                            mainHit = hit;
+                            mainDirection = direction;
+                        }
+                    });
+
+                    if (!mainHit || !mainDirection) return;
+
+                    const hitNormal = getHitNormal(mainHit);
+                    const hitPoint = mainHit.point.clone().add(hitNormal.clone().multiplyScalar(0.035));
+                    rayTracingVisualizationGroup.add(createMarker(hitPoint, objectColor, 0.045));
+
+                    lights.forEach(light => {
+                        const lightPosition = getLightWorldPosition(light);
+                        const toLight = lightPosition.clone().sub(hitPoint);
+
+                        if (toLight.lengthSq() < 0.0001) return;
+
+                        visualizationRaycaster.set(hitPoint, toLight.clone().normalize());
+                        visualizationRaycaster.far = Math.max(toLight.length() - 0.08, 0.1);
+                        const shadowHits = visualizationRaycaster.intersectObjects(traceObjects, false)
+                            .filter(hit => hit.object !== mainHit.object);
+                        const shadowColor = shadowHits.length > 0 ? 0xff5a5f : light.color.getHex();
+                        const shadowOpacity = light === sourceInfo.light ? 0.46 : 0.66;
+                        const shadowFloorPoint = getRayFloorIntersection(lightPosition, hitPoint);
+                        const shadowLinePoints = shadowFloorPoint
+                            ? [lightPosition, hitPoint, shadowFloorPoint]
+                            : [hitPoint, lightPosition];
+
+                        rayTracingVisualizationGroup.add(createLine(shadowLinePoints, shadowColor, shadowHits.length > 0 ? 0.36 : shadowOpacity));
+                        if (shadowFloorPoint) {
+                            rayTracingVisualizationGroup.add(createMarker(shadowFloorPoint, shadowColor, 0.026));
+                        }
+                    });
+
+                    let reflectionOrigin = hitPoint.clone();
+                    let reflectionDirection = mainDirection.clone().reflect(hitNormal).normalize();
+
+                    for (let bounce = 0; bounce < renderModeConfig.reflectionBounces; bounce++) {
+                        visualizationRaycaster.set(reflectionOrigin, reflectionDirection);
+                        visualizationRaycaster.far = 8;
+                        const reflectionHits = visualizationRaycaster.intersectObjects([...traceObjects, plane], false)
+                            .filter(hit => hit.distance > 0.08 && hit.object !== mainHit.object);
+                        const reflectionHit = reflectionHits[0];
+                        const reflectionEnd = reflectionHit
+                            ? reflectionHit.point
+                            : (getRayFloorIntersection(reflectionOrigin, reflectionOrigin.clone().add(reflectionDirection)) ||
+                                reflectionOrigin.clone().add(reflectionDirection.clone().multiplyScalar(4.5)));
+
+                        rayTracingVisualizationGroup.add(createLine([reflectionOrigin, reflectionEnd], 0xd16dff, 0.72 - bounce * 0.2));
+
+                        if (!reflectionHit) break;
+
+                        const nextNormal = getHitNormal(reflectionHit);
+                        reflectionOrigin = reflectionHit.point.clone().add(nextNormal.clone().multiplyScalar(0.035));
+                        reflectionDirection = reflectionDirection.clone().reflect(nextNormal).normalize();
                     }
                 });
-
-                if (!mainHit || !mainDirection) return;
-
-                const hitNormal = getHitNormal(mainHit);
-                const hitPoint = mainHit.point.clone().add(hitNormal.clone().multiplyScalar(0.035));
-                rayTracingVisualizationGroup.add(createMarker(hitPoint, objectColor, 0.045));
-
-                lights.forEach(light => {
-                    const lightPosition = getLightWorldPosition(light);
-                    const toLight = lightPosition.clone().sub(hitPoint);
-
-                    if (toLight.lengthSq() < 0.0001) return;
-
-                    visualizationRaycaster.set(hitPoint, toLight.clone().normalize());
-                    visualizationRaycaster.far = Math.max(toLight.length() - 0.08, 0.1);
-                    const shadowHits = visualizationRaycaster.intersectObjects(traceObjects, false)
-                        .filter(hit => hit.object !== mainHit.object);
-                    const shadowColor = shadowHits.length > 0 ? 0xff5a5f : light.color.getHex();
-                    rayTracingVisualizationGroup.add(createLine([hitPoint, lightPosition], shadowColor, shadowHits.length > 0 ? 0.42 : 0.7));
-                });
-
-                let reflectionOrigin = hitPoint.clone();
-                let reflectionDirection = mainDirection.clone().reflect(hitNormal).normalize();
-
-                for (let bounce = 0; bounce < renderModeConfig.reflectionBounces; bounce++) {
-                    visualizationRaycaster.set(reflectionOrigin, reflectionDirection);
-                    visualizationRaycaster.far = 8;
-                    const reflectionHits = visualizationRaycaster.intersectObjects([...traceObjects, plane], false)
-                        .filter(hit => hit.distance > 0.08 && hit.object !== mainHit.object);
-                    const reflectionHit = reflectionHits[0];
-                    const reflectionEnd = reflectionHit
-                        ? reflectionHit.point
-                        : reflectionOrigin.clone().add(reflectionDirection.clone().multiplyScalar(4.5));
-
-                    rayTracingVisualizationGroup.add(createLine([reflectionOrigin, reflectionEnd], 0xd16dff, 0.78 - bounce * 0.22));
-
-                    if (!reflectionHit) break;
-
-                    const nextNormal = getHitNormal(reflectionHit);
-                    reflectionOrigin = reflectionHit.point.clone().add(nextNormal.clone().multiplyScalar(0.035));
-                    reflectionDirection = reflectionDirection.clone().reflect(nextNormal).normalize();
-                }
             });
         }
 
@@ -927,14 +1657,46 @@
             ctx.strokeStyle = '#2cc9ff';
             ctx.strokeRect(185, 70, 18, 250);
 
-            const sphereGradient = ctx.createRadialGradient(470, 185, 12, 450, 170, 95);
-            sphereGradient.addColorStop(0, '#ffffff');
-            sphereGradient.addColorStop(0.35, '#8de7ff');
-            sphereGradient.addColorStop(1, '#20587a');
-            ctx.fillStyle = sphereGradient;
+            ctx.fillStyle = '#20587a';
             ctx.beginPath();
-            ctx.arc(455, 200, 78, 0, Math.PI * 2);
+            ctx.moveTo(410, 155);
+            ctx.lineTo(485, 135);
+            ctx.lineTo(540, 178);
+            ctx.lineTo(462, 205);
+            ctx.closePath();
             ctx.fill();
+            ctx.fillStyle = '#2c7ca8';
+            ctx.beginPath();
+            ctx.moveTo(410, 155);
+            ctx.lineTo(462, 205);
+            ctx.lineTo(462, 278);
+            ctx.lineTo(410, 226);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = '#8de7ff';
+            ctx.beginPath();
+            ctx.moveTo(462, 205);
+            ctx.lineTo(540, 178);
+            ctx.lineTo(540, 250);
+            ctx.lineTo(462, 278);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = '#d7fbff';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(410, 155);
+            ctx.lineTo(485, 135);
+            ctx.lineTo(540, 178);
+            ctx.lineTo(540, 250);
+            ctx.lineTo(462, 278);
+            ctx.lineTo(410, 226);
+            ctx.closePath();
+            ctx.moveTo(410, 155);
+            ctx.lineTo(462, 205);
+            ctx.lineTo(462, 278);
+            ctx.moveTo(462, 205);
+            ctx.lineTo(540, 178);
+            ctx.stroke();
 
             ctx.fillStyle = '#ffd166';
             ctx.beginPath();
@@ -962,16 +1724,17 @@
         function drawRenderDiagram() {
             if (renderModeConfig.mode === 'Rasterization') {
                 diagramTitle.textContent = 'Rasterization';
-                diagramCaption.textContent = 'Rasterization: chiếu các đỉnh tam giác lên mặt phẳng màn hình, tô các fragment nhìn thấy, sau đó shading theo vật liệu và ánh sáng.';
+                diagramCaption.textContent = 'Rasterization: minh họa shadow map của DirectionalLight; tia song song được chiếu xuống sàn để khớp với bóng đổ raster.';
                 drawRasterizationDiagram();
             } else {
                 diagramTitle.textContent = 'Ray Tracing';
-                diagramCaption.textContent = 'Ray Tracing: phát primary ray từ camera, kiểm tra giao cắt, rồi shading bằng shadow ray và reflection ray.';
+                diagramCaption.textContent = 'Ray Tracing: chế độ này render bằng shader ray tracer, sau đó phủ tia minh họa để so sánh shadow ray và reflection ray.';
                 drawRayTracingDiagram();
             }
         }
 
         function applyRenderMode() {
+            resizeRendererForMode();
             diagramPanel.classList.toggle('hidden', !renderModeConfig.showVisualization);
             rasterVisualizationGroup.visible = renderModeConfig.showVisualization && renderModeConfig.mode === 'Rasterization';
             rayTracingVisualizationGroup.visible = renderModeConfig.showVisualization && renderModeConfig.mode === 'Ray Tracing';
@@ -991,14 +1754,56 @@
             }
         }
 
-        function updateSelectionHelper() {
-            if (selectionBox) {
-                scene.remove(selectionBox);
-                selectionBox = null;
+        function clearSelectionHelper() {
+            if (!selectionOutline) return;
+
+            const helper = selectionOutline;
+            if (helper.parent) {
+                helper.parent.remove(helper);
             }
-            if (selectedObject) {
-                selectionBox = new THREE.BoxHelper(selectedObject, 0xffff00);
-                scene.add(selectionBox);
+            helper.traverse(disposeVisualizationObject);
+            selectionOutline = null;
+        }
+
+        function createSelectionOutline(object) {
+            if (!object.geometry) return null;
+
+            const useWireframe = object.geometry.type !== 'BoxGeometry';
+            const outlineGeometry = useWireframe
+                ? new THREE.WireframeGeometry(object.geometry)
+                : new THREE.EdgesGeometry(object.geometry, 18);
+            const outlineMaterial = new THREE.LineBasicMaterial({
+                color: 0xffff00,
+                transparent: true,
+                opacity: 0.95,
+                depthTest: false
+            });
+            const outline = new THREE.LineSegments(outlineGeometry, outlineMaterial);
+            outline.name = 'Selection Outline';
+            outline.renderOrder = 35;
+            outline.userData.isSelectionHelper = true;
+            outline.matrixAutoUpdate = false;
+            return outline;
+        }
+
+        function syncSelectionHelperTransform() {
+            if (!selectionOutline || !selectedObject) return;
+
+            selectedObject.updateWorldMatrix(true, false);
+            selectionOutline.matrix.copy(selectedObject.matrixWorld);
+            selectionOutline.matrixWorld.copy(selectedObject.matrixWorld);
+            selectionOutline.matrixWorldNeedsUpdate = false;
+        }
+
+        function updateSelectionHelper() {
+            clearSelectionHelper();
+
+            if (selectedObject && selectedObject.geometry) {
+                selectionOutline = createSelectionOutline(selectedObject);
+                if (selectionOutline) {
+                    scene.add(selectionOutline);
+                    syncSelectionHelperTransform();
+                }
             }
         }
 
@@ -1012,6 +1817,34 @@
             selectedObject = null;
             updateSelectionHelper();
             updateObjectEditorGUI();
+        }
+
+        function renderSceneOverlay() {
+            const hiddenObjects = [plane, gridHelper, ...objects];
+            const visibilityState = hiddenObjects.map(object => object.visible);
+            const previousBackground = scene.background;
+            const previousFog = scene.fog;
+
+            hiddenObjects.forEach(object => object.visible = false);
+            scene.background = null;
+            scene.fog = null;
+
+            renderer.clearDepth();
+            renderer.render(scene, camera);
+
+            hiddenObjects.forEach((object, index) => object.visible = visibilityState[index]);
+            scene.background = previousBackground;
+            scene.fog = previousFog;
+        }
+
+        function renderRayTracingFrame() {
+            updateRayTracingUniforms();
+            renderer.autoClear = true;
+            renderer.render(rayTracingScene, rayTracingCamera);
+
+            renderer.autoClear = false;
+            renderSceneOverlay();
+            renderer.autoClear = true;
         }
 
         window.addEventListener('pointerdown', (event) => {
@@ -1042,7 +1875,9 @@
             canvas.height = height;
             const ctx = canvas.getContext('2d');
             drawCallback(ctx, width, height);
-            return new THREE.CanvasTexture(canvas);
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.colorSpace = THREE.SRGBColorSpace;
+            return texture;
         }
 
         function createNoiseTexture(baseColor, noiseScale = 0.3, width = 256, height = 256) {
@@ -1104,6 +1939,7 @@
                     roughnessMap: roughnessMap,
                     envMapIntensity: 0.3
                 });
+                mat.userData.rayTextureKind = 1;
                 return mat;
             },
             metal: () => {
@@ -1117,6 +1953,7 @@
                     roughnessMap: roughnessMap,
                     envMapIntensity: 1.0
                 });
+                mat.userData.rayTextureKind = 1;
                 return mat;
             },
             fabric: () => {
@@ -1130,6 +1967,7 @@
                     roughnessMap: roughnessMap,
                     envMapIntensity: 0.1
                 });
+                mat.userData.rayTextureKind = 2;
                 return mat;
             },
             dirt: () => {
@@ -1143,6 +1981,7 @@
                     roughnessMap: roughnessMap,
                     envMapIntensity: 0.1
                 });
+                mat.userData.rayTextureKind = 1;
                 return mat;
             },
             water: () => {
@@ -1156,6 +1995,7 @@
                     roughnessMap: roughnessMap,
                     envMapIntensity: 0.8
                 });
+                mat.userData.rayTextureKind = 3;
                 return mat;
             },
             glass: () => {
@@ -1173,7 +2013,7 @@
         };
 
         function applyMaterialPreset(mesh, presetName) {
-            if (!mesh || mesh.userData.isLightSource) return;
+            if (!mesh) return;
             if (!materialPresets[presetName]) return;
 
             if (mesh.material) {
@@ -1194,10 +2034,10 @@
 
         const renderModeFolder = gui.addFolder('Chế độ Render');
         renderModeFolder.add(renderModeConfig, 'mode', ['Rasterization', 'Ray Tracing']).name('Chế độ').onChange(() => {
-            applyRenderMode();
+            requestRenderModeApply();
         });
         renderModeShowController = renderModeFolder.add(renderModeConfig, 'showVisualization').name('Hiển thị minh họa').onChange(() => {
-            applyRenderMode();
+            requestRenderModeApply('Đang cập nhật minh họa...');
         });
         renderModeFolder.add(renderModeConfig, 'primaryRayCount', 1, 9, 2).name('Số primary ray').onChange(() => {
             drawRenderDiagram();
@@ -1275,46 +2115,10 @@
                 scene.add(mesh);
                 objects.push(mesh);
                 selectObject(mesh);
-            },
-            addSphere: () => {
-                const geo = new THREE.SphereGeometry(0.6, 32, 16);
-                const mat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
-                const mesh = new THREE.Mesh(geo, mat);
-                mesh.position.set((Math.random()-0.5)*5, 0.6, (Math.random()-0.5)*5);
-                mesh.castShadow = true;
-                mesh.receiveShadow = true;
-                scene.add(mesh);
-                objects.push(mesh);
-                selectObject(mesh);
-            },
-            addPointLight: () => {
-                const light = new THREE.PointLight(Math.random() * 0xffffff, 10, 10);
-                light.position.set((Math.random()-0.5)*5, 2, (Math.random()-0.5)*5);
-                light.castShadow = true;
-                light.shadow.bias = -0.0001;
-                
-                const bulbGeo = new THREE.SphereGeometry(0.2, 16, 8);
-                const bulbMat = new THREE.MeshBasicMaterial({ color: light.color });
-                const bulb = new THREE.Mesh(bulbGeo, bulbMat);
-                
-                light.add(bulb);
-                bulb.userData.isLightSource = true;
-                bulb.userData.parentLight = light;
-
-                const pointLightHelper = new THREE.PointLightHelper(light, 0.5);
-                scene.add(pointLightHelper);
-                light.userData.helper = pointLightHelper;
-                lightHelpers.push(pointLightHelper);
-                
-                scene.add(light);
-                objects.push(bulb);
-                selectObject(bulb);
             }
         };
 
         toolsFolder.add(toolsConfig, 'addCube').name('Thêm Khối Hộp');
-        toolsFolder.add(toolsConfig, 'addSphere').name('Thêm Khối Cầu');
-        toolsFolder.add(toolsConfig, 'addPointLight').name('Thêm Đèn');
 
         let objectEditorFolder = null;
 
@@ -1328,96 +2132,65 @@
                 return;
             }
 
-            const typeLabel = selectedObject.userData.isLightSource 
-                ? 'Point Light' 
-                : selectedObject.geometry.type.replace('Geometry', '');
+            const typeLabel = selectedObject.geometry.type.replace('Geometry', '');
 
             objectEditorFolder = gui.addFolder(`Chỉnh sửa: ${typeLabel}`);
-            const positionTarget = selectedObject.userData.isLightSource
-                ? selectedObject.userData.parentLight
-                : selectedObject;
+            objectEditorFolder.add(selectedObject.position, 'x', -10, 10).name('Pos X');
+            objectEditorFolder.add(selectedObject.position, 'y', 0, 10).name('Pos Y');
+            objectEditorFolder.add(selectedObject.position, 'z', -10, 10).name('Pos Z');
+            objectEditorFolder.add(selectedObject.scale, 'x', 0.1, 5).name('Scale X');
+            objectEditorFolder.add(selectedObject.scale, 'y', 0.1, 5).name('Scale Y');
+            objectEditorFolder.add(selectedObject.scale, 'z', 0.1, 5).name('Scale Z');
 
-            objectEditorFolder.add(positionTarget.position, 'x', -10, 10).name('Pos X');
-            objectEditorFolder.add(positionTarget.position, 'y', 0, 10).name('Pos Y');
-            objectEditorFolder.add(positionTarget.position, 'z', -10, 10).name('Pos Z');
+            const rotParams = { 
+                rx: THREE.MathUtils.radToDeg(selectedObject.rotation.x),
+                ry: THREE.MathUtils.radToDeg(selectedObject.rotation.y),
+                rz: THREE.MathUtils.radToDeg(selectedObject.rotation.z)
+            };
+            const rotFolder = objectEditorFolder.addFolder('Rotation (deg)');
+            rotFolder.add(rotParams, 'rx', -180, 180).onChange(v => selectedObject.rotation.x = THREE.MathUtils.degToRad(v));
+            rotFolder.add(rotParams, 'ry', -180, 180).onChange(v => selectedObject.rotation.y = THREE.MathUtils.degToRad(v));
+            rotFolder.add(rotParams, 'rz', -180, 180).onChange(v => selectedObject.rotation.z = THREE.MathUtils.degToRad(v));
 
-            if (!selectedObject.userData.isLightSource) {
-                objectEditorFolder.add(selectedObject.scale, 'x', 0.1, 5).name('Scale X');
-                objectEditorFolder.add(selectedObject.scale, 'y', 0.1, 5).name('Scale Y');
-                objectEditorFolder.add(selectedObject.scale, 'z', 0.1, 5).name('Scale Z');
-
-                const rotParams = { 
-                    rx: THREE.MathUtils.radToDeg(selectedObject.rotation.x),
-                    ry: THREE.MathUtils.radToDeg(selectedObject.rotation.y),
-                    rz: THREE.MathUtils.radToDeg(selectedObject.rotation.z)
-                };
-                const rotFolder = objectEditorFolder.addFolder('Rotation (deg)');
-                rotFolder.add(rotParams, 'rx', -180, 180).onChange(v => selectedObject.rotation.x = THREE.MathUtils.degToRad(v));
-                rotFolder.add(rotParams, 'ry', -180, 180).onChange(v => selectedObject.rotation.y = THREE.MathUtils.degToRad(v));
-                rotFolder.add(rotParams, 'rz', -180, 180).onChange(v => selectedObject.rotation.z = THREE.MathUtils.degToRad(v));
-
-                if (selectedObject.material && selectedObject.material.color) {
-                    const colorObj = { color: selectedObject.material.color.getHex() };
-                    objectEditorFolder.addColor(colorObj, 'color').name('Màu sắc').onChange(v => {
-                        selectedObject.material.color.setHex(v);
-                    });
-                }
-
-                if (selectedObject.material && selectedObject.material.metalness !== undefined) {
-                    objectEditorFolder.add(selectedObject.material, 'metalness', 0, 1).name('Metalness');
-                    objectEditorFolder.add(selectedObject.material, 'roughness', 0, 1).name('Roughness');
-                }
-
-                if (selectedObject.material && selectedObject.material.wireframe !== undefined) {
-                    objectEditorFolder.add(selectedObject.material, 'wireframe').name('Wireframe');
-                }
-                objectEditorFolder.add(selectedObject, 'castShadow').name('Cast Shadow');
-                objectEditorFolder.add(selectedObject, 'receiveShadow').name('Receive Shadow');
-
-                const presetNames = ['none', 'stone', 'metal', 'fabric', 'dirt', 'water', 'glass'];
-                const presetParams = { preset: 'none' };
-                objectEditorFolder.add(presetParams, 'preset', presetNames).name('Material Preset').onChange(val => {
-                    if (val !== 'none') {
-                        applyMaterialPreset(selectedObject, val);
-                    }
+            if (selectedObject.material && selectedObject.material.color) {
+                const colorObj = { color: selectedObject.material.color.getHex() };
+                objectEditorFolder.addColor(colorObj, 'color').name('Màu sắc').onChange(v => {
+                    selectedObject.material.color.setHex(v);
                 });
-
-            } else {
-                const light = selectedObject.userData.parentLight;
-                
-                const lightColor = { color: light.color.getHex() };
-                objectEditorFolder.addColor(lightColor, 'color').name('Màu ánh sáng').onChange(v => {
-                    light.color.setHex(v);
-                    if (selectedObject.material && selectedObject.material.color) {
-                        selectedObject.material.color.setHex(v);
-                    }
-                });
-
-                objectEditorFolder.add(light, 'intensity', 0, 50).name('Cường độ (Intensity)');
-                objectEditorFolder.add(light, 'distance', 0, 50).name('Khoảng cách (Distance)');
-                objectEditorFolder.add(light, 'decay', 0, 2).name('Phân rã (Decay)');
             }
+
+            if (selectedObject.material && selectedObject.material.metalness !== undefined) {
+                objectEditorFolder.add(selectedObject.material, 'metalness', 0, 1).name('Metalness');
+                objectEditorFolder.add(selectedObject.material, 'roughness', 0, 1).name('Roughness');
+            }
+
+            if (selectedObject.material && selectedObject.material.wireframe !== undefined) {
+                objectEditorFolder.add(selectedObject.material, 'wireframe').name('Wireframe');
+            }
+            objectEditorFolder.add(selectedObject, 'castShadow').name('Cast Shadow');
+            objectEditorFolder.add(selectedObject, 'receiveShadow').name('Receive Shadow');
+
+            const presetNames = ['none', 'stone', 'metal', 'fabric', 'dirt', 'water', 'glass'];
+            const presetParams = { preset: 'none' };
+            objectEditorFolder.add(presetParams, 'preset', presetNames).name('Material Preset').onChange(val => {
+                if (val !== 'none') {
+                    applyMaterialPreset(selectedObject, val);
+                }
+            });
 
             objectEditorFolder.add({
                 delete: () => {
-                    if (selectedObject.userData.isLightSource) {
-                        const light = selectedObject.userData.parentLight;
-                        if (light.userData.helper) {
-                            scene.remove(light.userData.helper);
-                            const idx = lightHelpers.indexOf(light.userData.helper);
-                            if (idx > -1) lightHelpers.splice(idx, 1);
-                        }
-                        scene.remove(light);
-                    } else {
-                        removeRasterWireframe(selectedObject);
-                        scene.remove(selectedObject);
-                        if (selectedObject.geometry) selectedObject.geometry.dispose();
-                        if (selectedObject.material) {
-                            if (Array.isArray(selectedObject.material)) {
-                                selectedObject.material.forEach(m => m.dispose());
-                            } else {
-                                selectedObject.material.dispose();
-                            }
+                    clearSelectionHelper();
+
+                    removeRasterWireframe(selectedObject);
+                    disposeMeshVisualizationCache(selectedObject);
+                    scene.remove(selectedObject);
+                    if (selectedObject.geometry) selectedObject.geometry.dispose();
+                    if (selectedObject.material) {
+                        if (Array.isArray(selectedObject.material)) {
+                            selectedObject.material.forEach(m => m.dispose());
+                        } else {
+                            selectedObject.material.dispose();
                         }
                     }
                     
@@ -1437,12 +2210,14 @@
                 if (helper.update) helper.update();
             });
 
-            if (selectedObject && selectionBox) {
-                selectionBox.update();
-            }
-
+            syncSelectionHelperTransform();
             updateRenderVisualization();
-            renderer.render(scene, camera);
+            if (renderModeConfig.mode === 'Ray Tracing') {
+                renderRayTracingFrame();
+            } else {
+                renderer.autoClear = true;
+                renderer.render(scene, camera);
+            }
         }
         
         animate();
@@ -1450,13 +2225,13 @@
         window.addEventListener('resize', () => {
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
+            resizeRendererForMode();
             drawRenderDiagram();
             clampPanelPosition(instructionPanel);
             clampPanelPosition(diagramPanel);
         });
 
-        document.getElementById('loading').style.opacity = 0;
+        setLoading(null);
         
         toolsConfig.addCube();
         applyRenderMode();
