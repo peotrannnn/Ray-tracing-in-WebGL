@@ -393,9 +393,16 @@
         const rasterWireframes = new Map();
         const visualizationRaycaster = new THREE.Raycaster();
         let renderModeShowController = null;
+        const SHADING_MODE_OPTIONS = ['Standard (PBR)', 'Phong', 'Toon'];
+        const SHADING_MODE_VALUES = {
+            'Standard (PBR)': 0,
+            Phong: 1,
+            Toon: 2
+        };
 
         const renderModeConfig = {
             mode: 'Rasterization',
+            shadingMode: 'Standard (PBR)',
             showVisualization: true,
             primaryRayCount: 5,
             reflectionBounces: 1,
@@ -433,6 +440,7 @@
             uLightColor: { value: Array.from({ length: MAX_RAY_LIGHTS }, () => new THREE.Color()) },
             uLightIntensity: { value: Array.from({ length: MAX_RAY_LIGHTS }, () => 0) },
             uAmbientIntensity: { value: ambientLight.intensity },
+            uShadingMode: { value: SHADING_MODE_VALUES[renderModeConfig.shadingMode] },
             uReflectionBounces: { value: renderModeConfig.reflectionBounces },
             uFloorY: { value: plane.position.y + 0.006 },
             uFogColor: { value: scene.background.clone() },
@@ -486,6 +494,7 @@
                 uniform float uLightIntensity[MAX_RAY_LIGHTS];
 
                 uniform float uAmbientIntensity;
+                uniform float uShadingMode;
                 uniform int uReflectionBounces;
                 uniform float uFloorY;
                 uniform vec3 uFogColor;
@@ -680,6 +689,13 @@
                     return h.hit > 0.5 ? 0.16 : 1.0;
                 }
 
+                float getToonBand(float ndotl) {
+                    if (ndotl > 0.78) return 1.0;
+                    if (ndotl > 0.48) return 0.68;
+                    if (ndotl > 0.18) return 0.38;
+                    return 0.16;
+                }
+
                 vec3 shadeDirect(Hit hit, vec3 viewDir) {
                     vec3 color = hit.color * (0.08 + uAmbientIntensity * 0.12);
 
@@ -699,13 +715,30 @@
                         float attenuation = kind < 0.5 ? 1.0 : 1.0 / (1.0 + 0.035 * distanceToLight * distanceToLight);
                         float intensity = uLightIntensity[i] * (kind < 0.5 ? 0.9 : 0.18);
 
-                        vec3 halfVector = normalize(lightDirection + viewDir);
-                        float specPower = mix(80.0, 18.0, clamp(hit.roughness, 0.0, 1.0));
-                        float specular = pow(max(dot(hit.normal, halfVector), 0.0), specPower);
-                        float specStrength = mix(0.04, 0.62, clamp(hit.metalness, 0.0, 1.0));
-                        vec3 diffuse = hit.color * ndotl * (1.0 - hit.metalness * 0.55);
-
-                        color += shadow * attenuation * intensity * uLightColor[i] * (diffuse + specular * specStrength);
+                        if (uShadingMode < 0.5) {
+                            vec3 halfVector = normalize(lightDirection + viewDir);
+                            float specPower = mix(80.0, 18.0, clamp(hit.roughness, 0.0, 1.0));
+                            float specular = pow(max(dot(hit.normal, halfVector), 0.0), specPower);
+                            float specStrength = mix(0.04, 0.62, clamp(hit.metalness, 0.0, 1.0));
+                            vec3 diffuse = hit.color * ndotl * (1.0 - hit.metalness * 0.55);
+                            color += shadow * attenuation * intensity * uLightColor[i] * (diffuse + specular * specStrength);
+                        } else if (uShadingMode < 1.5) {
+                            vec3 reflectDirection = reflect(-lightDirection, hit.normal);
+                            float shininess = mix(96.0, 14.0, clamp(hit.roughness, 0.0, 1.0));
+                            float specular = pow(max(dot(viewDir, reflectDirection), 0.0), shininess);
+                            float specStrength = mix(0.22, 0.48, clamp(hit.metalness, 0.0, 1.0));
+                            vec3 diffuse = hit.color * ndotl;
+                            color += shadow * attenuation * intensity * uLightColor[i] * (diffuse + specular * specStrength);
+                        } else {
+                            vec3 reflectDirection = reflect(-lightDirection, hit.normal);
+                            float toonDiffuse = getToonBand(ndotl);
+                            float toonShadow = shadow > 0.5 ? 1.0 : 0.32;
+                            float specular = pow(max(dot(viewDir, reflectDirection), 0.0), 42.0);
+                            float specBand = specular > 0.55 ? 0.42 : 0.0;
+                            float rim = pow(1.0 - max(dot(viewDir, hit.normal), 0.0), 3.0) * 0.16;
+                            vec3 diffuse = hit.color * toonDiffuse;
+                            color += toonShadow * attenuation * intensity * uLightColor[i] * (diffuse + vec3(specBand) + hit.color * rim);
+                        }
                     }
 
                     return color;
@@ -724,7 +757,9 @@
 
                     vec3 viewDir = normalize(-rd);
                     vec3 color = shadeDirect(hit, viewDir);
-                    float reflectionAmount = clamp(hit.metalness * 0.55 + (1.0 - hit.roughness) * 0.16, 0.0, 0.68);
+                    float reflectionAmount = uShadingMode > 1.5
+                        ? 0.0
+                        : clamp(hit.metalness * 0.55 + (1.0 - hit.roughness) * 0.16, 0.0, 0.68);
 
                     if (uReflectionBounces > 0 && reflectionAmount > 0.025) {
                         vec3 reflectedDirection = normalize(reflect(rd, hit.normal));
@@ -1196,6 +1231,7 @@
             rayTracingUniforms.uCameraTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
             rayTracingUniforms.uCameraAspect.value = camera.aspect;
             rayTracingUniforms.uAmbientIntensity.value = ambientLight.intensity;
+            rayTracingUniforms.uShadingMode.value = SHADING_MODE_VALUES[renderModeConfig.shadingMode] ?? 0;
             rayTracingUniforms.uReflectionBounces.value = renderModeConfig.reflectionBounces;
             rayTracingUniforms.uFloorY.value = plane.position.y + 0.006;
             rayTracingUniforms.uFogColor.value.copy(scene.background);
@@ -1927,80 +1963,187 @@
             }, width, height);
         }
 
+        function createToonGradientMap() {
+            const colors = new Uint8Array([70, 145, 255]);
+            const gradientMap = new THREE.DataTexture(colors, colors.length, 1, THREE.RedFormat);
+            gradientMap.minFilter = THREE.NearestFilter;
+            gradientMap.magFilter = THREE.NearestFilter;
+            gradientMap.needsUpdate = true;
+            return gradientMap;
+        }
+
+        const toonGradientMap = createToonGradientMap();
+
+        function cloneMaterialBase(base) {
+            return {
+                color: base.color ? base.color.clone() : new THREE.Color(0xffffff),
+                map: base.map || null,
+                roughnessMap: base.roughnessMap || null,
+                roughness: base.roughness ?? 0.55,
+                metalness: base.metalness ?? 0.0,
+                envMapIntensity: base.envMapIntensity ?? 0.6,
+                opacity: base.opacity ?? 1.0,
+                transparent: base.transparent ?? false,
+                depthWrite: base.depthWrite ?? true,
+                wireframe: base.wireframe ?? false,
+                rayTextureKind: base.rayTextureKind ?? 0
+            };
+        }
+
+        function getMaterialBase(material) {
+            const stored = material && material.userData ? material.userData.shadingBase : null;
+            return cloneMaterialBase({
+                color: material && material.color ? material.color : (stored && stored.color),
+                map: material && material.map ? material.map : (stored && stored.map),
+                roughnessMap: material && material.roughnessMap ? material.roughnessMap : (stored && stored.roughnessMap),
+                roughness: material && material.roughness !== undefined
+                    ? material.roughness
+                    : (stored && stored.roughness !== undefined ? stored.roughness : 0.55),
+                metalness: material && material.metalness !== undefined
+                    ? material.metalness
+                    : (stored && stored.metalness !== undefined ? stored.metalness : 0.0),
+                envMapIntensity: material && material.envMapIntensity !== undefined
+                    ? material.envMapIntensity
+                    : (stored && stored.envMapIntensity !== undefined ? stored.envMapIntensity : 0.6),
+                opacity: material && material.opacity !== undefined
+                    ? material.opacity
+                    : (stored && stored.opacity !== undefined ? stored.opacity : 1.0),
+                transparent: material && material.transparent !== undefined
+                    ? material.transparent
+                    : (stored && stored.transparent !== undefined ? stored.transparent : false),
+                depthWrite: material && material.depthWrite !== undefined
+                    ? material.depthWrite
+                    : (stored && stored.depthWrite !== undefined ? stored.depthWrite : true),
+                wireframe: material && material.wireframe !== undefined
+                    ? material.wireframe
+                    : (stored && stored.wireframe !== undefined ? stored.wireframe : false),
+                rayTextureKind: material && material.userData && material.userData.rayTextureKind !== undefined
+                    ? material.userData.rayTextureKind
+                    : (stored && stored.rayTextureKind !== undefined ? stored.rayTextureKind : 0)
+            });
+        }
+
+        function createMaterialForShading(base, shadingMode = renderModeConfig.shadingMode) {
+            const materialBase = cloneMaterialBase(base);
+            const transparent = materialBase.transparent || materialBase.opacity < 1.0;
+            const common = {
+                color: materialBase.color.clone(),
+                map: materialBase.map,
+                transparent,
+                opacity: materialBase.opacity,
+                depthWrite: materialBase.depthWrite,
+                wireframe: materialBase.wireframe
+            };
+
+            let material;
+            if (shadingMode === 'Phong') {
+                material = new THREE.MeshPhongMaterial({
+                    ...common,
+                    shininess: THREE.MathUtils.lerp(96, 14, THREE.MathUtils.clamp(materialBase.roughness, 0, 1)),
+                    specular: new THREE.Color(0xffffff).multiplyScalar(THREE.MathUtils.lerp(0.22, 0.48, materialBase.metalness))
+                });
+            } else if (shadingMode === 'Toon') {
+                material = new THREE.MeshToonMaterial({
+                    ...common,
+                    gradientMap: toonGradientMap
+                });
+            } else {
+                material = new THREE.MeshStandardMaterial({
+                    ...common,
+                    roughness: materialBase.roughness,
+                    metalness: materialBase.metalness,
+                    roughnessMap: materialBase.roughnessMap,
+                    envMapIntensity: materialBase.envMapIntensity
+                });
+            }
+
+            material.userData.shadingBase = materialBase;
+            material.userData.rayTextureKind = materialBase.rayTextureKind;
+            return material;
+        }
+
+        function applyShadingModeToMeshes() {
+            getEditableMeshes().forEach(mesh => {
+                if (!mesh.material) return;
+
+                const oldMaterial = mesh.material;
+                const materialBase = getMaterialBase(oldMaterial);
+                mesh.material = createMaterialForShading(materialBase);
+                disposeMaterialResource(oldMaterial);
+            });
+
+            updateObjectEditorGUI();
+        }
+
         const materialPresets = {
             stone: () => {
                 const diffuse = createNoiseTexture(0x888888, 0.25);
                 const roughnessMap = createNoiseTexture(0x808080, 0.4);
-                const mat = new THREE.MeshStandardMaterial({
-                    color: 0xaaaaaa,
+                return createMaterialForShading({
+                    color: new THREE.Color(0xaaaaaa),
                     roughness: 0.8,
                     metalness: 0.1,
                     map: diffuse,
                     roughnessMap: roughnessMap,
-                    envMapIntensity: 0.3
+                    envMapIntensity: 0.3,
+                    rayTextureKind: 1
                 });
-                mat.userData.rayTextureKind = 1;
-                return mat;
             },
             metal: () => {
                 const diffuse = createNoiseTexture(0x444444, 0.15);
                 const roughnessMap = createNoiseTexture(0x808080, 0.3);
-                const mat = new THREE.MeshStandardMaterial({
-                    color: 0x888888,
+                return createMaterialForShading({
+                    color: new THREE.Color(0x888888),
                     roughness: 0.25,
                     metalness: 1.0,
                     map: diffuse,
                     roughnessMap: roughnessMap,
-                    envMapIntensity: 1.0
+                    envMapIntensity: 1.0,
+                    rayTextureKind: 1
                 });
-                mat.userData.rayTextureKind = 1;
-                return mat;
             },
             fabric: () => {
                 const diffuse = createFabricTexture();
                 const roughnessMap = createNoiseTexture(0x808080, 0.6);
-                const mat = new THREE.MeshStandardMaterial({
-                    color: 0xffffff,
+                return createMaterialForShading({
+                    color: new THREE.Color(0xffffff),
                     roughness: 0.9,
                     metalness: 0.0,
                     map: diffuse,
                     roughnessMap: roughnessMap,
-                    envMapIntensity: 0.1
+                    envMapIntensity: 0.1,
+                    rayTextureKind: 2
                 });
-                mat.userData.rayTextureKind = 2;
-                return mat;
             },
             dirt: () => {
                 const diffuse = createNoiseTexture(0x8b5a2b, 0.35);
                 const roughnessMap = createNoiseTexture(0x808080, 0.7);
-                const mat = new THREE.MeshStandardMaterial({
-                    color: 0x8b5a2b,
+                return createMaterialForShading({
+                    color: new THREE.Color(0x8b5a2b),
                     roughness: 0.95,
                     metalness: 0.0,
                     map: diffuse,
                     roughnessMap: roughnessMap,
-                    envMapIntensity: 0.1
+                    envMapIntensity: 0.1,
+                    rayTextureKind: 1
                 });
-                mat.userData.rayTextureKind = 1;
-                return mat;
             },
             water: () => {
                 const diffuse = createWaterTexture();
                 const roughnessMap = createNoiseTexture(0x808080, 0.2);
-                const mat = new THREE.MeshStandardMaterial({
-                    color: 0x2266aa,
+                return createMaterialForShading({
+                    color: new THREE.Color(0x2266aa),
                     roughness: 0.2,
                     metalness: 0.1,
                     map: diffuse,
                     roughnessMap: roughnessMap,
-                    envMapIntensity: 0.8
+                    envMapIntensity: 0.8,
+                    rayTextureKind: 3
                 });
-                mat.userData.rayTextureKind = 3;
-                return mat;
             },
             glass: () => {
-                const mat = new THREE.MeshStandardMaterial({
-                    color: 0xaaddff,
+                return createMaterialForShading({
+                    color: new THREE.Color(0xaaddff),
                     roughness: 0.05,
                     metalness: 0.2,
                     transparent: true,
@@ -2008,7 +2151,6 @@
                     envMapIntensity: 1.2,
                     depthWrite: false
                 });
-                return mat;
             }
         };
 
@@ -2035,6 +2177,10 @@
         const renderModeFolder = gui.addFolder('Chế độ Render');
         renderModeFolder.add(renderModeConfig, 'mode', ['Rasterization', 'Ray Tracing']).name('Chế độ').onChange(() => {
             requestRenderModeApply();
+        });
+        renderModeFolder.add(renderModeConfig, 'shadingMode', SHADING_MODE_OPTIONS).name('Kiểu shading').onChange(() => {
+            applyShadingModeToMeshes();
+            requestRenderModeApply('Đang đổi kiểu shading...');
         });
         renderModeShowController = renderModeFolder.add(renderModeConfig, 'showVisualization').name('Hiển thị minh họa').onChange(() => {
             requestRenderModeApply('Đang cập nhật minh họa...');
@@ -2107,7 +2253,11 @@
         const toolsConfig = {
             addCube: () => {
                 const geo = new THREE.BoxGeometry(1, 1, 1);
-                const mat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
+                const mat = createMaterialForShading({
+                    color: new THREE.Color(Math.floor(Math.random() * 0xffffff)),
+                    roughness: 0.55,
+                    metalness: 0.0
+                });
                 const mesh = new THREE.Mesh(geo, mat);
                 mesh.position.set((Math.random()-0.5)*5, 0.5, (Math.random()-0.5)*5);
                 mesh.castShadow = true;
@@ -2156,6 +2306,9 @@
                 const colorObj = { color: selectedObject.material.color.getHex() };
                 objectEditorFolder.addColor(colorObj, 'color').name('Màu sắc').onChange(v => {
                     selectedObject.material.color.setHex(v);
+                    if (selectedObject.material.userData && selectedObject.material.userData.shadingBase) {
+                        selectedObject.material.userData.shadingBase.color.setHex(v);
+                    }
                 });
             }
 
