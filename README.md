@@ -1,4 +1,4 @@
-# graphicsPlayground - Three.js: Trình soạn thảo đồ họa, càng làm càng dui!
+# graphicsPlayground - Three.js: Trình soạn thảo đồ họa!
 
 ## Mô tả Lab 6
 
